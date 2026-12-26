@@ -506,6 +506,26 @@ export function agyHeadCwd(text: string): string | undefined {
 // ---------------------------------------------------------------------------
 
 export interface OpencodeMessage { data: any; time_created: number; time_updated: number; parts: any[] }
+
+/**
+ * A v2 `session_message` row in the v1 shape the parsers read. Assistant content
+ * is in `session_part` rows, or inside the message for chats migrated from v1.
+ */
+export function opencodeV2Message(row: { type: string; data: string; time_created: number; time_updated: number }, partRows: any[]): OpencodeMessage {
+  let data: any = {};
+  try { data = JSON.parse(row.data) ?? {}; } catch { /* skip */ }
+  const raw: any[] = row.type === 'user' ? [{ type: 'text', text: data.text }] : [...(Array.isArray(data.content) ? data.content : []), ...partRows];
+  const parts = raw.map(p => {
+    if (p?.type !== 'tool') return p;
+    const state = p.state ?? {};
+    const text = Array.isArray(state.content) ? state.content.filter((c: any) => typeof c?.text === 'string').map((c: any) => c.text).join('\n') : '';
+    return { type: 'tool', tool: p.name, callID: p.id, state: { status: state.status === 'streaming' ? 'running' : state.status, input: state.input, output: state.output ?? (text || state.error?.message) } };
+  });
+  // Stopping a turn is recorded as an error, but it is not a failure.
+  const error = data.error && !/abort|interrupt/i.test(String(data.error.type)) ? { name: data.error.message || data.error.type } : undefined;
+  return { data: { role: row.type, time: data.time, modelID: data.model?.id, error }, time_created: row.time_created, time_updated: row.time_updated, parts };
+}
+
 export function opencodeLive(messages: OpencodeMessage[], options: { updatedMs: number; now?: number; todos?: Array<{ content: string; status: string }> }): ChatLive {
   const now = options.now ?? Date.now();
   const age = Math.max(0, now - options.updatedMs);

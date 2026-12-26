@@ -248,8 +248,8 @@ describe('Ultra Code', () => {
     // Builders called directly with the raw value still never pass it on.
     expect(thinkingToEffort('ultracode')).toBe('high');
     expect(cursorModelFlag('composer-2.5', 'ultracode')).toBe(cursorModelFlag('composer-2.5', 'max'));
-    const oc = buildOpencodeArgv({ bin: 'opencode', cwd: '/tmp', text: 'x', thinking: 'ultracode' });
-    expect(oc.slice(oc.indexOf('--variant'), oc.indexOf('--variant') + 2)).toEqual(['--variant', 'max']);
+    const oc = buildOpencodeArgv({ bin: 'opencode', text: 'x', model: 'p/m', thinking: 'ultracode', variants: ['low', 'max'] });
+    expect(oc).toContain('p/m#max');
     const agy = buildAgyArgv({ bin: 'agy', text: 'x', model: 'gemini-3.1-pro', thinking: 'ultracode' });
     expect(agy.slice(agy.indexOf('--effort'), agy.indexOf('--effort') + 2)).toEqual(['--effort', 'high']);
     expect(buildCodexArgv({ bin: 'codex', cwd: '/tmp', text: 'x', thinking: 'ultracode' })).toContain('model_reasoning_effort="high"');

@@ -140,6 +140,37 @@ describe('read-only discovery of native chats', () => {
     expect(scanner.history('opencode', 'ses_1').result.map(e => e.kind)).toEqual(['user', 'tool-start']);
   });
 
+  test('OpenCode v2 chats are read from its new tables, not the frozen v1 ones', () => {
+    const { roots, work } = fixture();
+    setRoots(roots);
+    const now = Date.now();
+    const db = new Database(join(roots.opencode, 'opencode.db'));
+    db.exec('CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, time_updated INTEGER, time_archived INTEGER); CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT); CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)');
+    db.query('INSERT INTO session_v2 VALUES (?,?,?,?,?,?)').run('ses_2', null, work, 'New chat', now - 1000, null);
+    db.query('INSERT INTO session_v2 VALUES (?,?,?,?,?,?)').run('ses_2child', 'ses_2', work, 'subtask', now, null);
+    const message = (id: string, type: string, seq: number, data: object) => db.query('INSERT INTO session_message VALUES (?,?,?,?,?,?,?)').run(id, 'ses_2', type, seq, now - 9000 + seq, now - 9000 + seq, JSON.stringify(data));
+    message('u1', 'user', 1, { text: 'say hi', time: { created: now - 9000 } });
+    // Migrated from v1: the content is inside the message.
+    message('a1', 'assistant', 2, { model: { id: 'm' }, time: { created: now - 8000, completed: now - 7500 }, content: [{ type: 'text', text: 'hi' }] });
+    message('i1', 'idle', 3, { outcome: 'succeeded' });
+    message('u2', 'user', 4, { text: 'run pwd', time: { created: now - 7000 } });
+    message('a2', 'assistant', 5, { model: { id: 'm' }, time: { created: now - 6000, completed: now - 1000 }, content: [], error: { type: 'aborted', message: 'Aborted' } });
+    const part = (ordinal: number, data: object) => db.query('INSERT INTO session_part VALUES (?,?,?,?,?,?,?,?)').run('a2', 'ses_2', ordinal, 'x', null, now, now, JSON.stringify(data));
+    part(0, { type: 'tool', id: 'c1', name: 'shell', state: { status: 'completed', input: { command: 'pwd' }, content: [{ type: 'text', text: work }] } });
+    part(1, { type: 'text', text: 'done' });
+    db.close();
+    const scanner = new Scanner();
+    const rows = scanner.scan('opencode').result;
+    expect(rows.map(r => r.hostChatId)).toEqual(['ses_2']);
+    // A stopped turn is not a failed one.
+    expect(rows[0].live).toMatchObject({ state: 'done', lastText: 'done', model: 'm' });
+    const history = scanner.history('opencode', 'ses_2');
+    expect(history.result.map(e => [e.kind, e.text ?? e.toolOutput ?? e.toolName])).toEqual([
+      ['user', 'say hi'], ['text', 'hi'], ['user', 'run pwd'], ['tool-start', 'shell'], ['tool-end', work], ['text', 'done'],
+    ]);
+    expect(scanner.history('opencode', 'ses_2', history.fingerprint).unchanged).toBe(true);
+  });
+
   test('history follows an appended transcript incrementally and reports unchanged files', () => {
     const { roots, claudeFile } = fixture();
     setRoots(roots);

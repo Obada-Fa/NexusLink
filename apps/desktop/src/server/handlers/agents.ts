@@ -79,6 +79,8 @@ interface AgentDef {
   id: string;
   name: string;
   bin?: string;
+  /** Listed only on a PC that has it, instead of showing as "not installed". */
+  optional?: boolean;
   capabilities: AgentCapabilities;
   makeAdapter(session: AgentSession): AgentAdapter;
 }
@@ -276,6 +278,21 @@ const AGENT_DEFS: AgentDef[] = [
     makeAdapter: (s) => new OpenCodeAdapter(s),
   },
   {
+    // OpenCode with the local Qwen inside a Docker container that only sees the
+    // chat's folder. `qwen-box` takes the same arguments as `opencode`.
+    id: 'qwen-box',
+    name: 'Qwen Docker',
+    bin: 'qwen-box',
+    optional: true,
+    capabilities: {
+      modes: ['agent', 'plan'],
+      thinkingLevels: ['low', 'medium', 'extra-high'],
+      models: [],
+      images: false,
+    },
+    makeAdapter: (s) => new OpenCodeAdapter(s, 'qwen-box'),
+  },
+  {
     id: 'antigravity',
     name: 'Antigravity',
     bin: 'agy',
@@ -316,7 +333,7 @@ export function getCachedAgentIcon(_agentId: string): string | undefined {
 }
 
 export function listAgents(): AgentInfo[] {
-  return AGENT_DEFS.map((d) => {
+  return AGENT_DEFS.filter((d) => !d.optional || !d.bin || which(d.bin)).map((d) => {
     const catalog = listAgentModels(d.id);
     const models = withModelThinkingLevels(d.id, collapseModelFamilies(catalog).map((m) => ({
       ...m,
@@ -589,6 +606,64 @@ export function fetchOpencodeGoStatus(bin: string): 'go' | 'byok' | 'unknown' {
   return cached ?? 'unknown';
 }
 
+/** Thinking variants each OpenCode model accepts; any other one fails the turn. */
+const opencodeVariants = new Map<string, string[]>(); // keyed by provider/model
+
+/** `opencode api model.list` → picker rows, plus the variants each model accepts. */
+export function parseOpencodeModelInfo(text: string): { models: AgentModelOption[]; variants: Map<string, string[]> } {
+  const models: AgentModelOption[] = [];
+  const variants = new Map<string, string[]>();
+  let rows: unknown;
+  try { rows = (JSON.parse(text) as { data?: unknown }).data; } catch { rows = undefined; }
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (typeof row?.providerID !== 'string' || typeof row.id !== 'string' || row.enabled === false) continue;
+    const id = `${row.providerID}/${row.id}`;
+    models.push({ id, name: typeof row.name === 'string' && row.name ? row.name : row.id });
+    variants.set(id, (Array.isArray(row.variants) ? row.variants : [])
+      .map((v: { id?: unknown }) => v?.id).filter((v: unknown): v is string => typeof v === 'string'));
+  }
+  return { models, variants };
+}
+
+/** Models in the container's own config: asking its CLI would start a container. */
+export function parseQwenBoxModels(text: string): { models: AgentModelOption[]; variants: Map<string, string[]> } {
+  const models: AgentModelOption[] = [];
+  const variants = new Map<string, string[]>();
+  const config = JSON.parse(text) as {
+    model?: string;
+    provider?: Record<string, { models?: Record<string, { name?: string; variants?: Record<string, unknown> }> }>;
+  };
+  for (const [provider, def] of Object.entries(config.provider ?? {})) {
+    for (const [model, info] of Object.entries(def.models ?? {})) {
+      const id = `${provider}/${model}`;
+      models.push({ id, name: info.name || model });
+      variants.set(id, Object.keys(info.variants ?? {}));
+    }
+  }
+  // The phone preselects the first row, so the configured default goes first.
+  models.sort((a, b) => Number(b.id === config.model) - Number(a.id === config.model));
+  return { models, variants };
+}
+
+async function fetchOpencodeModels(bin: string, network: boolean): Promise<AgentModelOption[]> {
+  // `--refresh` left the CLI in v2; an older one still uses it to reach the network.
+  let listed = network ? parseAgentModelList(await runCatalogCommand([bin, 'models', '--refresh'], 8000)) : [];
+  if (!listed.some((m) => m.id.includes('/'))) listed = parseAgentModelList(await runCatalogCommand([bin, 'models'], 8000));
+  listed = listed.filter((m) => m.id.includes('/'));
+  // `models` has loaded this folder by now; a cold `api` call can answer with an empty list.
+  const info = parseOpencodeModelInfo(await runCatalogCommand(
+    [bin, 'api', 'model.list', '--param', `location[directory]=${process.cwd()}`], 8000));
+  for (const [id, variants] of info.variants) opencodeVariants.set(id, variants);
+  const names = new Map(info.models.map((m) => [m.id, m.name]));
+  return listed.map((m) => ({ ...m, name: names.get(m.id) ?? m.name }));
+}
+
+async function fetchQwenBoxModels(): Promise<AgentModelOption[]> {
+  const info = parseQwenBoxModels(readFileSync(join(homedir(), '.local', 'share', 'qwen-box', 'opencode.json'), 'utf8'));
+  for (const [id, variants] of info.variants) opencodeVariants.set(id, variants);
+  return info.models;
+}
+
 /** Refresh one agent's live model list in the background (never on the RPC thread). */
 function refreshAgentModels(agentId: string, network = false): Promise<void> {
   const def = AGENT_DEFS.find((d) => d.id === agentId);
@@ -599,12 +674,14 @@ function refreshAgentModels(agentId: string, network = false): Promise<void> {
   if (running) return running;
   const bin = which(def.bin);
   if (!bin) return Promise.resolve();
-  // `opencode models --refresh` hits the network; only an explicit refresh asks for it.
-  const argv = agentId === 'opencode' && network ? [bin, 'models', '--refresh'] : [bin, 'models'];
   // Codex has no `models` command; its catalog is only exposed through app-server.
   const fetchLive = agentId === 'codex'
     ? fetchCodexModels(bin)
-    : runCatalogCommand(argv, 8000).then(parseAgentModelList);
+    : agentId === 'opencode'
+      ? fetchOpencodeModels(bin, network)
+      : agentId === 'qwen-box'
+        ? fetchQwenBoxModels()
+        : runCatalogCommand([bin, 'models'], 8000).then(parseAgentModelList);
   const job = fetchLive.then((live) => {
     if (live.length) {
       modelCache.set(agentId, augmentAgentModels(agentId, live));
@@ -817,29 +894,49 @@ export function buildCursorArgv(opts: {
   return argv;
 }
 
+const OPENCODE_VARIANTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+/**
+ * The variant for a thinking level: the closest one the model offers on the
+ * same side of medium. Medium, or a model whose variants are not known, uses
+ * the model's default, because OpenCode refuses a variant the model lacks.
+ */
+export function opencodeVariant(thinking: string | undefined, offered: string[] | undefined): string | undefined {
+  const want = thinking === 'extra-high' ? 'xhigh' : thinking === ULTRACODE_THINKING ? 'max' : thinking;
+  const medium = OPENCODE_VARIANTS.indexOf('medium');
+  const rank = OPENCODE_VARIANTS.indexOf(want ?? '');
+  if (rank < 0 || rank === medium) return undefined;
+  return (offered ?? [])
+    .map((id) => ({ id, rank: OPENCODE_VARIANTS.indexOf(id) }))
+    .filter((v) => v.rank >= 0 && (rank < medium ? v.rank < medium : v.rank > medium))
+    .sort((a, b) => Math.abs(a.rank - rank) - Math.abs(b.rank - rank))[0]?.id;
+}
+
+/** OpenCode v2 runs in the process's working directory; it has no `--dir`. */
 export function buildOpencodeArgv(opts: {
   bin: string;
-  cwd: string;
   session?: string | null;
   text: string;
   model?: string;
   mode?: AgentMode;
   thinking?: string;
+  /** Variants the model accepts, when known. */
+  variants?: string[];
   imagePaths?: string[];
   permissionMode?: AgentSessionInfo['permissionMode'];
 }): string[] {
-  const argv = [opts.bin, 'run', '--format', 'json', '--dir', opts.cwd];
+  const argv = [opts.bin, 'run', '--format', 'json'];
   // Ask turns reach this adapter only after whole-turn approval in Nexus.
   if (opts.permissionMode) argv.push('--auto');
-  if (opts.model && opts.model !== 'default') argv.push('--model', opts.model);
-  if (opts.mode === 'plan') argv.push('--agent', 'plan');
-  if (isModelEffortSupported('opencode', opts.model)) {
-    const variant = opts.thinking && opts.thinking !== 'medium' ? opts.thinking : undefined;
-    if (variant) argv.push('--variant', variant === 'extra-high' || variant === ULTRACODE_THINKING ? 'max' : variant);
+  if (opts.model && opts.model !== 'default') {
+    const variant = opencodeVariant(opts.thinking, opts.variants);
+    argv.push('--model', variant ? `${opts.model}#${variant}` : opts.model);
   }
+  if (opts.mode === 'plan') argv.push('--agent', 'plan');
   if (opts.session) argv.push('--session', opts.session);
   for (const p of opts.imagePaths ?? []) argv.push('--file', p);
-  argv.push(opts.text.trim() || 'Please look at the attached image(s).');
+  // After `--`, a message that starts with a dash is text and not a flag.
+  argv.push('--', opts.text.trim() || 'Please look at the attached image(s).');
   return argv;
 }
 
@@ -1421,6 +1518,7 @@ export function isDefaultSessionTitle(title: string | undefined, agentId?: strin
     current === (def?.name ?? '') ||
     current === 'Antigravity' ||
     current === 'OpenCode' ||
+    current === 'Qwen Docker' ||
     current === 'Cursor CLI' ||
     current === 'Claude Code' ||
     current === 'Code Agent' ||
@@ -1849,7 +1947,9 @@ export function cancelAgent(agentSessionId: string): { ok: boolean } {
   const session = agentSessions.get(agentSessionId);
   if (!session) return { ok: false };
   session.adapter.cancel();
-  if (session.info.hostChatId) {
+  // OpenCode cancels its background work on the first signal; a second one makes
+  // it quit before that, and the work would go on without the chat.
+  if (session.info.hostChatId && !(session.adapter instanceof OpenCodeAdapter)) {
     killHostChatProcesses(session.info.agent, session.info.hostChatId);
   }
   const settled = closeDanglingAgents(closeDanglingToolStarts(session.history, 'Stopped.'), 'Stopped.');
@@ -2763,8 +2863,10 @@ export function parseOpencodeStreamEvent(msg: Record<string, unknown>): AgentDel
     return [{ kind: 'result', text: '' }];
   }
   if (type === 'error') {
+    const err = msg.error as { message?: unknown; data?: { message?: unknown } } | string | undefined;
+    const detail = typeof err === 'object' && err ? (err.message ?? err.data?.message) : err;
     const text =
-      (typeof msg.error === 'string' && msg.error) ||
+      (typeof detail === 'string' && detail) ||
       (typeof part.message === 'string' && part.message) ||
       (typeof msg.message === 'string' && msg.message) ||
       JSON.stringify(msg.error ?? part ?? msg);
@@ -3739,7 +3841,7 @@ class CursorAdapter implements AgentAdapter {
 
 // ---------------------------------------------------------------------------
 // OpenCode adapter — `opencode run --format json` per prompt, resumed with
-// --session. JSONL events are step_start / text / tool_use / step_finish.
+// --session; also drives `qwen-box`, the same CLI in a container. JSONL events are step_start / text / tool_use / step_finish.
 // ---------------------------------------------------------------------------
 
 class OpenCodeAdapter implements AgentAdapter {
@@ -3750,7 +3852,7 @@ class OpenCodeAdapter implements AgentAdapter {
   private pendingResult: AgentDelta | undefined;
   private streamedText = false;
 
-  constructor(private session: AgentSession) {}
+  constructor(private session: AgentSession, private cli: 'opencode' | 'qwen-box' = 'opencode') {}
 
   bindHostChat(id: string): void {
     this.ocSession = id;
@@ -3761,16 +3863,24 @@ class OpenCodeAdapter implements AgentAdapter {
     this.sawResult = false;
     this.pendingResult = undefined;
     this.streamedText = false;
-    const bin = resolveBin('opencode') ?? 'opencode';
+    if (this.cli === 'qwen-box' && opts?.imagePaths?.length) {
+      setBusy(this.session, false);
+      emit(this.session, {
+        kind: 'error',
+        text: 'Qwen Docker cannot open photos from the phone: its container only sees the project folder. Send the message without the photo, or put the picture in the project folder.',
+      });
+      return;
+    }
+    const bin = resolveBin(this.cli) ?? this.cli;
     const argv = buildOpencodeArgv({
       permissionMode: opts?.permissionMode,
       bin,
-      cwd: this.session.info.cwd,
       session: this.ocSession,
       text,
       model: opts?.model,
       mode: opts?.mode,
       thinking: opts?.thinking,
+      variants: opencodeVariants.get(opts?.model ?? ''),
       imagePaths: opts?.imagePaths,
     });
     const gen = this.streamGen;

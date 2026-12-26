@@ -53,7 +53,7 @@ export function sessionSummary(hostId: string, session: AgentSessionInfo, live?:
   const safety = session.busy ? 'busy' : interrupted ? 'unknown' : 'ready';
   return {id:identity(hostId,session.agent,session.hostChatId || session.agentSessionId),hostId,source:session.agent,sourceName:sourceName(session.agent),nativeId:session.hostChatId,agentSessionId:session.agentSessionId,permissionMode:session.permissionMode,managed:!imported,title:session.title,preview:session.preview,folderId:folder.id,folderPath:folder.path,folderName:folder.name,activityAt:validActivity(session.updatedAt) || validActivity(session.createdAt),archived:session.archived === true,taskState:session.taskState,activity:session.activity,execution:session.taskState === 'waiting' ? 'needsReply' : session.busy ? 'working' : interrupted ? 'unknown' : 'idle',capabilities:{read:true,continue:safety === 'ready' && session.status === 'running',safety,reason:safety === 'busy' ? 'This chat is working on the PC.' : interrupted ? 'This chat was interrupted by a host restart. Check the original run on the PC, or start a new chat.' : undefined},live:sessionLive(session,live)};
 }
-function sourceName(source: string) { return ({claude:'Claude Code',cursor:'Cursor',codex:'Codex',opencode:'OpenCode',antigravity:'Antigravity',mock:'NexusLink'} as Record<string,string>)[source] || source; }
+function sourceName(source: string) { return ({claude:'Claude Code',cursor:'Cursor',codex:'Codex',opencode:'OpenCode','qwen-box':'Qwen Docker',antigravity:'Antigravity',mock:'NexusLink'} as Record<string,string>)[source] || source; }
 
 /** Discovery row (from the provider worker) → library row. */
 export function scanSummary(hostId: string, source: string, row: any): ChatSummary {

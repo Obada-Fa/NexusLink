@@ -102,6 +102,8 @@ export function agentSourceLabel(agentId: string, source?: string): string {
       return 'Cursor';
     case 'opencode':
       return 'OpenCode';
+    case 'qwen-box':
+      return 'Qwen Docker';
     case 'antigravity':
       return 'Antigravity';
     case 'codex':

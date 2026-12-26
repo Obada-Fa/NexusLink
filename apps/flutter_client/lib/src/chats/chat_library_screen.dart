@@ -290,6 +290,7 @@ class _ChatLibraryScreenState extends ConsumerState<ChatLibraryScreen>
                       'claude',
                       'cursor',
                       'opencode',
+                      'qwen-box',
                       'antigravity',
                       'mock',
                     ])
@@ -302,6 +303,7 @@ class _ChatLibraryScreenState extends ConsumerState<ChatLibraryScreen>
                                   'claude': 'Claude',
                                   'cursor': 'Cursor',
                                   'opencode': 'OpenCode',
+                                  'qwen-box': 'Qwen Docker',
                                   'antigravity': 'Antigravity',
                                   'mock': 'NexusLink',
                                 }[source]!,

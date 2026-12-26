@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { Database } from 'bun:sqlite';
 import type { ChatLive, ChatSubagent } from '../../../rpc-types/src/chat';
 import { roots } from '../paths';
-import { LIVE, agyFirstPrompt, agyHeadCwd, agyLive, claudeLive, clip, codexLive, freshnessLive, opencodeLive, parseJsonLines, type AgySummaryState, type OpencodeMessage } from './live';
+import { LIVE, agyFirstPrompt, agyHeadCwd, agyLive, claudeLive, clip, codexLive, freshnessLive, opencodeLive, opencodeV2Message, parseJsonLines, type AgySummaryState, type OpencodeMessage } from './live';
 import {
   cleanMessageText, clipTitle, cwdFromAgyCliHistory, cwdFromAgyProjectResources, cwdFromDashedSlug, extractProtobufStrings, listCursorCliHostChats,
   listCursorIdeHostChats, loadCursorCliHistory, loadCursorIdeHistory, parseAgyCliHistoryLine, parseAgyJsonl, parseAgyStepStrings,
@@ -478,7 +478,21 @@ export class Scanner {
   // OpenCode: one read-only SQLite store, no CLI
   // -------------------------------------------------------------------------
   private opencodeDb() { return openDb(join(roots().opencode, 'opencode.db')); }
-  private opencodeLiveFor(db: Database, id: string, updated: number, now: number): ChatLive {
+  /** v2 moved chats (older ones included) to new tables and no longer writes the old ones. */
+  private opencodeIsV2(db: Database) { return !!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_v2'").get(); }
+  private opencodeV2Messages(db: Database, id: string, last?: number): OpencodeMessage[] {
+    const rows = (db.query(`SELECT id,type,data,time_created,time_updated FROM session_message WHERE session_id=? AND type IN ('user','assistant') ORDER BY seq DESC LIMIT ?`).all(id, last ?? -1) as any[]).reverse();
+    const parts = new Map<string, any[]>();
+    const add = (p: any) => { try { (parts.get(p.message_id) || parts.set(p.message_id, []).get(p.message_id)!).push(JSON.parse(p.data)); } catch { /* skip */ } };
+    if (last === undefined) (db.query('SELECT message_id,data FROM session_part WHERE session_id=? ORDER BY message_id,ordinal').all(id) as any[]).forEach(add);
+    else for (const m of rows) (db.query('SELECT message_id,data FROM session_part WHERE message_id=? ORDER BY ordinal').all(m.id) as any[]).forEach(add);
+    return rows.map(m => opencodeV2Message(m, parts.get(m.id) || []));
+  }
+  private opencodeLiveFor(db: Database, id: string, updated: number, now: number, v2: boolean): ChatLive {
+    if (v2) {
+      const todos = db.query('SELECT content,status FROM todo WHERE session_id=? ORDER BY position').all(id) as any[];
+      return opencodeLive(this.opencodeV2Messages(db, id, 8), { updatedMs: updated, now, todos });
+    }
     const messages = (db.query('SELECT id,data,time_created,time_updated FROM message WHERE session_id=? ORDER BY time_created DESC LIMIT 8').all(id) as any[]).reverse();
     const parsed: OpencodeMessage[] = messages.map((m, i) => {
       let data: any = {};
@@ -495,9 +509,11 @@ export class Scanner {
     const db = this.opencodeDb();
     if (!db) return [];
     try {
+      const v2 = this.opencodeIsV2(db);
+      const select = `SELECT id,directory,title,time_updated,time_archived FROM ${v2 ? 'session_v2' : 'session'}`;
       const sessions = (ids
-        ? ids.map(id => db.query('SELECT id,directory,title,time_updated,time_archived FROM session WHERE id=?').get(id)).filter(Boolean)
-        : db.query('SELECT id,directory,title,time_updated,time_archived FROM session WHERE parent_id IS NULL').all()) as any[];
+        ? ids.map(id => db.query(`${select} WHERE id=?`).get(id)).filter(Boolean)
+        : db.query(`${select} WHERE parent_id IS NULL`).all()) as any[];
       return sessions.map(s => {
         const updated = Number(s.time_updated) || 0;
         const key = `opencode:${s.id}`;
@@ -505,7 +521,7 @@ export class Scanner {
         let live: ChatLive | undefined;
         if (now - updated < LIVE.warmMs) {
           if (hit && hit.key === String(updated) && (now - updated > LIVE.staleMs + 60_000 || now - hit.at < 1_500)) live = hit.value;
-          else { live = this.opencodeLiveFor(db, s.id, updated, now); this.tails.set(key, { key: String(updated), at: now, value: live }); }
+          else { live = this.opencodeLiveFor(db, s.id, updated, now, v2); this.tails.set(key, { key: String(updated), at: now, value: live }); }
         }
         return this.remember('opencode', { hostChatId: s.id, title: clipTitle(s.title || '') || 'OpenCode conversation', cwd: s.directory || '', updatedAt: updated, resumable: true, source: 'OpenCode', archived: !!s.time_archived, live });
       });
@@ -637,6 +653,13 @@ export class Scanner {
     const db = this.opencodeDb();
     if (!db) throw new Error('OpenCode’s chat database is unavailable on this PC.');
     try {
+      if (this.opencodeIsV2(db)) {
+        const mark = db.query('SELECT s.time_updated AS t, (SELECT COUNT(*) FROM session_message WHERE session_id=s.id) AS n, (SELECT MAX(time_updated) FROM session_message WHERE session_id=s.id) AS m, (SELECT MAX(time_updated) FROM session_part WHERE session_id=s.id) AS p FROM session_v2 s WHERE s.id=?').get(id) as any;
+        if (!mark) throw new Error('This OpenCode conversation no longer exists.');
+        const fp = `v2:${mark.t}:${mark.n}:${mark.m}:${mark.p}`;
+        if (fingerprint === fp) return { result: [], fingerprint: fp, unchanged: true };
+        return { result: parseOpencodeExport({ messages: this.opencodeV2Messages(db, id).map(m => ({ info: m.data, parts: m.parts })) }), fingerprint: fp };
+      }
       const mark = db.query('SELECT s.time_updated AS t, (SELECT COUNT(*) FROM message WHERE session_id=s.id) AS n, (SELECT MAX(time_updated) FROM part WHERE session_id=s.id) AS p FROM session s WHERE s.id=?').get(id) as any;
       if (!mark) throw new Error('This OpenCode conversation no longer exists.');
       const fp = `${mark.t}:${mark.n}:${mark.p}`;

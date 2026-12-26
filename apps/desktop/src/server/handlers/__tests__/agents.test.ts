@@ -3,7 +3,7 @@ import { parseCodexModels } from '../../../../../../packages/chat-core/src/provi
 
 import { describe, expect, test } from 'bun:test';
 import { homedir, tmpdir } from 'node:os';
-import { existsSync, realpathSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join, delimiter } from 'node:path';
 import type { AgentEvent, WsMessage } from '@nexuslink/rpc-types';
 import {
@@ -22,6 +22,10 @@ import {
   parseCursorStreamEvent,
   withoutDuplicateResult,
   parseOpencodeStreamEvent,
+  parseOpencodeModelInfo,
+  parseQwenBoxModels,
+  opencodeVariant,
+  cancelAgent,
   parseAgyStreamEvent,
   describeCursorToolCall,
   formatCursorToolInput,
@@ -348,17 +352,18 @@ describe('composer flags and attachments', () => {
 
     const oc = buildOpencodeArgv({
       bin: 'opencode',
-      cwd: '/tmp/proj',
-      text: 'hi',
+      text: '--dir is broken',
+      model: 'opencode/big-pickle',
       mode: 'plan',
       thinking: 'max',
+      variants: ['low', 'high'],
+      session: 'ses_1',
       imagePaths: ['/tmp/a.png'],
+      permissionMode: 'full-access',
     });
-    expect(oc).toContain('--agent');
-    expect(oc).toContain('--variant');
-    expect(oc).toContain('max');
-    expect(oc).toContain('--file');
-    expect(oc).toContain('/tmp/a.png');
+    // Exact on purpose: OpenCode v2 refuses the whole turn over one unknown flag.
+    expect(oc).toEqual(['opencode', 'run', '--format', 'json', '--auto', '--model', 'opencode/big-pickle#high',
+      '--agent', 'plan', '--session', 'ses_1', '--file', '/tmp/a.png', '--', '--dir is broken']);
 
     const agy = buildAgyArgv({
       bin: 'agy',
@@ -647,6 +652,98 @@ describe('CLI stream parsers', () => {
     expect(
       withoutDuplicateResult({ kind: 'result', text: 'only in the result event' }, false),
     ).toEqual({ kind: 'result', text: 'only in the result event' });
+  });
+
+  test('OpenCode thinking maps to a variant the model offers, or to none', () => {
+    expect(opencodeVariant('high', ['low', 'high', 'max'])).toBe('high');
+    expect(opencodeVariant('extra-high', ['low', 'xhigh'])).toBe('xhigh');
+    expect(opencodeVariant('high', ['low', 'xhigh'])).toBe('xhigh');
+    expect(opencodeVariant('minimal', ['low', 'high'])).toBe('low');
+    // Never crosses medium, and never guesses: an unknown variant fails the turn.
+    expect(opencodeVariant('low', ['high'])).toBeUndefined();
+    expect(opencodeVariant('medium', ['low', 'high'])).toBeUndefined();
+    expect(opencodeVariant('high', [])).toBeUndefined();
+    expect(opencodeVariant('high', undefined)).toBeUndefined();
+    expect(opencodeVariant(undefined, ['high'])).toBeUndefined();
+  });
+
+  test('reads OpenCode model info and the container config', () => {
+    const info = parseOpencodeModelInfo(JSON.stringify({ data: [
+      { providerID: 'opencode', id: 'a-free', name: 'A Free', enabled: true, variants: [{ id: 'low' }, { id: 'max' }] },
+      { providerID: 'opencode', id: 'off', name: 'Off', enabled: false },
+      { id: 'no-provider' }, null,
+    ] }));
+    expect(info.models).toEqual([{ id: 'opencode/a-free', name: 'A Free' }]);
+    expect(info.variants.get('opencode/a-free')).toEqual(['low', 'max']);
+    expect(parseOpencodeModelInfo('Unrecognized subcommand').models).toEqual([]);
+
+    const box = parseQwenBoxModels(JSON.stringify({ model: 'local/b', provider: { local: { models: {
+      a: { name: 'A' }, b: { name: 'B', variants: { low: {}, xhigh: {} } },
+    } } } }));
+    expect(box.models).toEqual([{ id: 'local/b', name: 'B' }, { id: 'local/a', name: 'A' }]);
+    expect(box.variants.get('local/b')).toEqual(['low', 'xhigh']);
+  });
+
+  test('shows the message of an OpenCode error, not its JSON', () => {
+    expect(parseOpencodeStreamEvent({ type: 'error', error: { type: 'provider.no-route', message: 'Variant unavailable' } }))
+      .toEqual([{ kind: 'error', text: 'Variant unavailable' }]);
+    expect(parseOpencodeStreamEvent({ type: 'error', error: { name: 'E', data: { message: 'Old shape' } } }))
+      .toEqual([{ kind: 'error', text: 'Old shape' }]);
+  });
+
+  test('OpenCode Stop sends one signal, also in a resumed chat', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nexus-oc-stop-'));
+    const log = join(dir, 'log');
+    for (const bin of ['opencode', 'qwen-box']) {
+      writeFileSync(join(dir, bin), `#!${process.execPath}
+const fs = require('node:fs');
+const note = (t) => fs.appendFileSync(${JSON.stringify(log)}, t + '\\n');
+for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => { note(s); setTimeout(() => process.exit(0), 300); });
+note('start ' + process.cwd());
+setInterval(() => {}, 1000);
+`, { mode: 0o755 });
+    }
+    const oldPath = process.env.PATH;
+    process.env.PATH = dir + delimiter + oldPath;
+    const lines = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []);
+    try {
+      for (const agent of ['opencode', 'qwen-box']) {
+        rmSync(log, { force: true });
+        const chat = createAgentSession(agent, dir, 'stop', { hostChatId: `ses_${agent}` });
+        promptAgent(chat.agentSessionId, 'long work');
+        for (let i = 0; i < 100 && !lines().length; i++) await Bun.sleep(30);
+        cancelAgent(chat.agentSessionId);
+        await Bun.sleep(500);
+        expect(lines()).toEqual([`start ${realpathSync(dir)}`, 'SIGTERM']);
+        closeAgentSession(chat.agentSessionId);
+      }
+    } finally {
+      process.env.PATH = oldPath;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Qwen Docker is listed only where it is installed, and refuses photos', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nexus-box-'));
+    const oldPath = process.env.PATH;
+    try {
+      writeFileSync(join(dir, 'qwen-box'), '#!/bin/sh\ntouch "$(dirname "$0")/spawned"\n', { mode: 0o755 });
+      process.env.PATH = dir + delimiter + oldPath;
+      const box = listAgents().find((a) => a.id === 'qwen-box');
+      expect(box).toMatchObject({ name: 'Qwen Docker', available: true });
+      expect(box!.capabilities.images).toBe(false);
+      const chat = createAgentSession('qwen-box', dir);
+      promptAgent(chat.agentSessionId, 'look', { images: [{ name: 'a.png', mime: 'image/png', data: 'aGk=' }] });
+      const last = agentHistory(chat.agentSessionId).at(-1)!;
+      expect(last.kind).toBe('error');
+      expect(last.text).toContain('photo');
+      expect(listAgentSessions().find((s) => s.agentSessionId === chat.agentSessionId)!.busy).toBe(false);
+      expect(existsSync(join(dir, 'spawned'))).toBe(false);
+      closeAgentSession(chat.agentSessionId);
+    } finally {
+      process.env.PATH = oldPath;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('parses OpenCode run --format json text and tools', () => {

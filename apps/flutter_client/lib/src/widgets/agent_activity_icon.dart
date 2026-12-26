@@ -134,6 +134,7 @@ String agentSourceLabel(String agentId, [String? source]) {
     'claude' => 'Claude',
     'cursor' => 'Cursor',
     'opencode' => 'OpenCode',
+    'qwen-box' => 'Qwen Docker',
     'antigravity' => 'Antigravity',
     'mock' => 'Demo Agent',
     _ => _titleCaseAgent(agentId),

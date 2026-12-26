@@ -18,6 +18,7 @@ async function until(check: () => boolean) {
 for (const [agent, bin, flag] of [
   ['cursor', 'cursor-agent', '--force'],
   ['opencode', 'opencode', '--auto'],
+  ['qwen-box', 'qwen-box', '--auto'],
   ['antigravity', 'agy', '--dangerously-skip-permissions'],
 ]) {
   test(`${agent}: Ask gates each turn before spawn; denial and Stop never launch; auto mode runs`, async () => {
