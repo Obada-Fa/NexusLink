@@ -237,20 +237,34 @@ test('the live step names the file and estimates speed', () => {
   const p = new OpencodeProgress(0);
   const feed = (type: string, created: number, data: Json = {}) => p.feed({ type, created, data });
   feed('session.step.started', 0);
-  expect(p.current()).toEqual({ phase: 'waiting', label: 'Reading the chat', since: 0 });
+  expect(p.current(0)).toEqual({ phase: 'waiting', label: 'Reading the chat', since: 0 });
   feed('session.step.first-token', 1000);
   feed('session.reasoning.delta', 1000, { delta: 'x'.repeat(36) });
   feed('session.reasoning.delta', 3000, { delta: 'x'.repeat(324) });
-  expect(p.current()).toMatchObject({ phase: 'thinking', label: 'Thinking', tokens: 100, tokensPerSecond: 50 });
+  expect(p.current(5000)).toMatchObject({ phase: 'thinking', label: 'Thinking', tokens: 100, tokensPerSecond: 50 });
   feed('session.tool.input.started', 4000, { name: 'write' });
   feed('session.tool.input.delta', 4100, { delta: '{"path": "/p/src/ga' });
-  expect(p.current().label).toBe('Writing a file');
+  expect(p.current(5000).label).toBe('Writing a file');
   feed('session.tool.input.delta', 4200, { delta: 'me.js", "content": "' });
-  expect(p.current()).toMatchObject({ label: 'Writing game.js', since: 4000 });
+  expect(p.current(5000)).toMatchObject({ label: 'Writing game.js', since: 4000 });
   feed('session.tool.called', 5000, { input: { path: '/p/src/game.js' } });
-  expect(p.current()).toMatchObject({ phase: 'tool', label: 'Editing game.js' });
+  expect(p.current(5000)).toMatchObject({ phase: 'tool', label: 'Editing game.js' });
   p.waitForUser();
-  expect(p.current().label).toBe('Waiting for your answer');
+  expect(p.current(5000).label).toBe('Waiting for your answer');
+});
+
+test('a turn waiting in line or gone quiet says so', () => {
+  const p = new OpencodeProgress(0);
+  p.feed({ type: 'session.step.started', created: 1000, data: {} });
+  p.queuedBehind = 'Horse and rook';
+  expect(p.current(500_000).label).toBe('In line: the model is busy with “Horse and rook”');
+  p.feed({ type: 'session.reasoning.delta', created: 2000, data: { delta: 'hm' } });
+  expect(p.current(3000).label).toBe('Thinking');
+  expect(p.current(2000 + 4 * 60_000).label).toBe('Thinking · nothing new for 4 min, it may be stuck');
+  p.feed({ type: 'session.tool.called', created: 3000, data: { input: {} } });
+  expect(p.current(900_000).label).not.toContain('stuck');
+  p.waitForUser();
+  expect(p.current(9_000_000).label).toBe('Waiting for your answer');
 });
 
 test('event lines may arrive in any pieces', () => {

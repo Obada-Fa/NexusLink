@@ -15,6 +15,9 @@ function preparing(tool: string, input: string): string {
   return `Preparing ${tool || 'a tool'}`;
 }
 
+/** Reading a long chat can take a minute or two; longer silence is worth saying. */
+const QUIET_MINUTES = 3;
+
 /**
  * What an OpenCode turn is doing, from its server's event stream. The chat only
  * gets finished tool calls, so minutes of thinking or writing one long file would
@@ -34,12 +37,24 @@ export class OpencodeProgress {
   private toolName = '';
   private toolInput = '';
 
-  constructor(startedAt: number) { this.since = startedAt; }
+  /** The last sign of life from this turn. */
+  private lastEvent: number;
+  /** The chat a one-at-a-time local model is still busy with, when it is not this one. */
+  queuedBehind: string | undefined;
+
+  constructor(startedAt: number) { this.since = startedAt; this.lastEvent = startedAt; }
+
+  /** Whether the model itself is busy with this turn, or due to be. */
+  get usesModel(): boolean { return this.phase !== 'tool' && this.activity !== 'waiting'; }
+  /** Nothing has come back for the current request yet. */
+  get unanswered(): boolean { return this.phase === 'waiting' && this.activity !== 'waiting'; }
+  get waitingSince(): number { return this.since; }
 
   /** Returns true when there is something new to show. Events must be this session's. */
   feed(event: Json): boolean {
     const data = obj(event.data);
     const at = num(event.created) ?? Date.now();
+    this.lastEvent = Math.max(this.lastEvent, at);
     switch (event.type) {
       case 'session.step.started':
         this.chars = 0;
@@ -97,8 +112,16 @@ export class OpencodeProgress {
 
   waitForUser(): void { this.show('waiting', 'Waiting for your answer', Date.now(), 'waiting'); }
 
-  current(): AgentProgress {
+  current(now = Date.now()): AgentProgress {
     const live: AgentProgress = { phase: this.phase, label: this.label, since: this.since };
+    if (this.unanswered && this.queuedBehind) live.label = `In line: the model is busy with “${this.queuedBehind}”`;
+    else if (this.usesModel) {
+      const quiet = Math.floor((now - this.lastEvent) / 60_000);
+      if (quiet >= QUIET_MINUTES) {
+        live.label += ` · nothing new for ${quiet} min, it may be stuck`;
+        return live;
+      }
+    }
     if (this.chars && (this.phase === 'thinking' || this.phase === 'writing')) {
       live.tokens = Math.round(this.chars / this.charsPerToken);
       const seconds = ((this.lastDelta ?? 0) - (this.generatingSince ?? 0)) / 1000;

@@ -616,7 +616,14 @@ export function fetchOpencodeGoStatus(bin: string): 'go' | 'byok' | 'unknown' {
 const opencodeVariants = new Map<string, string[]>(); // keyed by provider/model
 /** Context window each OpenCode model has, for the chat's stats. */
 const opencodeContext = new Map<string, number>(); // keyed by provider/model
+/** Models served on this PC, with their port. Such a server usually takes one chat at a time. */
+const opencodeLocal = new Map<string, string>();
 function rememberContext(id: string, model: unknown): void {
+  const base = (model as { settings?: { baseURL?: unknown } } | null)?.settings?.baseURL;
+  try {
+    const url = new URL(String(base));
+    if (['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) opencodeLocal.set(id, url.port);
+  } catch { /* an online model */ }
   const context = (model as { limit?: { context?: unknown } } | null)?.limit?.context;
   if (typeof context === 'number' && context > 0) opencodeContext.set(id, context);
 }
@@ -644,13 +651,13 @@ export function parseQwenBoxModels(text: string): { models: AgentModelOption[]; 
   const variants = new Map<string, string[]>();
   const config = JSON.parse(text) as {
     model?: string;
-    provider?: Record<string, { models?: Record<string, { name?: string; variants?: Record<string, unknown> }> }>;
+    provider?: Record<string, { options?: { baseURL?: string }; models?: Record<string, { name?: string; variants?: Record<string, unknown> }> }>;
   };
   for (const [provider, def] of Object.entries(config.provider ?? {})) {
     for (const [model, info] of Object.entries(def.models ?? {})) {
       const id = `${provider}/${model}`;
       models.push({ id, name: info.name || model });
-      rememberContext(id, info);
+      rememberContext(id, { ...info, settings: def.options });
       variants.set(id, Object.keys(info.variants ?? {}));
     }
   }
@@ -1049,6 +1056,8 @@ export function claudeUserContent(
 interface AgentSession {
   /** Live step of a running OpenCode turn; gone when the turn ends. */
   progress?: OpencodeProgress;
+  /** Port of the model server on this PC that the running turn uses. */
+  localModel?: string;
   info: AgentSessionInfo;
   history: AgentEvent[];
   adapter: AgentAdapter;
@@ -4110,6 +4119,7 @@ class OpenCodeAdapter implements AgentAdapter {
     const id = session.info.agentSessionId;
     const current = () => generation === this.generation;
     const model = opts?.model && opts.model !== 'default' ? opts.model : undefined;
+    session.localModel = model ? opencodeLocal.get(model) : undefined;
     const progress = this.showProgress();
     const turn = new OpencodeTurn(
       opencodeCliClient((args) => spawnArgv([bin, ...args]), session.info.cwd, hostEnv()),
@@ -4175,6 +4185,7 @@ class OpenCodeAdapter implements AgentAdapter {
     session.progress = progress;
     let sent = '', sentAt = 0;
     const timer = setInterval(() => {
+      progress.queuedBehind = chatAheadInLine(session, progress);
       const live = progress.current();
       const text = JSON.stringify(live);
       // Repeated now and then, for a phone that has just reconnected.
@@ -4211,6 +4222,19 @@ class OpenCodeAdapter implements AgentAdapter {
   }
 
   close(): void { this.cancel(); }
+}
+
+/** The title of the chat a local model is working on while this one still waits for its first word. */
+function chatAheadInLine(session: AgentSession, progress: OpencodeProgress): string | undefined {
+  if (!session.localModel || !progress.unanswered || Date.now() - progress.waitingSince < 3000) return undefined;
+  let ahead: AgentSession | undefined;
+  for (const other of agentSessions.values()) {
+    const theirs = other.progress;
+    if (other === session || !other.info.busy || other.localModel !== session.localModel || !theirs?.usesModel) continue;
+    if (!theirs.unanswered) { ahead = other; break; }
+    if (theirs.waitingSince < progress.waitingSince && theirs.waitingSince < (ahead?.progress?.waitingSince ?? Infinity)) ahead = other;
+  }
+  return ahead && clipTitle(ahead.info.title).slice(0, 60);
 }
 
 /** Where a Qwen Docker container sees the project folder. */
