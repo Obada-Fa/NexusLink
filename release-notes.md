@@ -1,3 +1,13 @@
+## NexusLink Test 1.0.54+60
+
+- **Answer OpenCode's questions.** When OpenCode or Qwen Docker asks something, the chat shows a card: pick an answer, type your own, or skip. The agent waits for you. Before, the question was cancelled and the agent guessed.
+- **See what it is doing.** Instead of only "Working…", a chat shows the current step, such as the file being written, with an estimated speed. It also says when a local model is busy with another chat, and when nothing new has arrived for a few minutes.
+- **Chat stats.** In OpenCode and Qwen Docker chats, tap the chat name for tokens per second, context use, the wait for the first word, and totals.
+- **Lost connection.** A chat no longer keeps showing "Working" when the phone has lost the PC.
+- **Chat list.** "Done today" shows the chats it counts, picking an app applies at once and can be cleared with one tap, and scrolling keeps working when a chat changes on the PC.
+
+Update the host as well: most of this runs on the PC. Tested with automated tests and a simulated model, not yet on a phone.
+
 ## NexusLink Test 1.0.53+59
 
 - **OpenCode 2 works again.** New chats failed because OpenCode 2 dropped options that Nexus still sent. Chats made with OpenCode 2 now show up with their full history, and only thinking levels the model supports are used.
