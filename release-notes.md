@@ -1,3 +1,11 @@
+## NexusLink Test 1.0.53+59
+
+- **OpenCode 2 works again.** New chats failed because OpenCode 2 dropped options that Nexus still sent. Chats made with OpenCode 2 now show up with their full history, and only thinking levels the model supports are used.
+- **Stop really stops OpenCode.** In a continued chat, Stop could report "cancelled" while the agent kept working on the PC.
+- **Qwen Docker.** On a PC with the `qwen-box` launcher, **Agents → New chat** offers a local model locked in a container that only sees the chosen project folder. It refuses broad folders such as the whole home folder, and cannot open photos from the phone yet.
+
+These fixes run on the PC, so update the host as well. They were tested live on a Linux host, but not yet on a phone.
+
 ## NexusLink Test 1.0.51+57
 
 - **Lower-bandwidth mirroring.** Virtual sessions, window mirrors and Desktop open with MJPEG, then switch to hardware H.264 after the first decoded picture when the Linux host supports it. MJPEG returns if H.264 fails. Use **Show stream stats** in the mirror toolbar to see codec, bitrate, frame rate, and estimated tap-to-next-frame time.
