@@ -17,6 +17,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:speech_to_text/speech_recognition_error.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
+import '../agents/agent_question_card.dart';
+import '../agents/opencode_stats_sheet.dart';
 import '../agents/subagent_widgets.dart';
 import '../agents/subagents.dart';
 import '../rpc/models.dart';
@@ -111,6 +113,10 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
   final _pendingApprovals = <String, ({String sessionId, AgentEvent event})>{};
   bool _stopping = false;
   final _resolvedApprovals = <String>{};
+  final _questionDrafts = <String, AgentQuestionDraft>{};
+
+  /// The running step of an OpenCode turn, by session id (`agent-live`).
+  final _liveSteps = <String, Map<String, dynamic>>{};
   String _mode = 'agent';
   String _thinking = 'medium';
   String? _model;
@@ -181,6 +187,11 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
       !_savedCopy &&
       _chatSummary.json['managed'] == true &&
       (_chatSummary.json['capabilities'] as Map?)?['safety'] == 'busy';
+
+  /// The turn is not over: working, or held up until the owner answers.
+  bool _turnOpen(ChatSummary chat) =>
+      chat.execution == 'working' ||
+      (chat.execution == 'needsReply' && chat.json['managed'] == true);
 
   RpcClient? get _client => ref.read(activeClientProvider);
 
@@ -319,6 +330,7 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
       }
       _unsubs.clear();
       _unsubs.add(client.subscribe('agent-event', _onPush));
+      _unsubs.add(client.subscribe('agent-live', _onLive));
       _unsubs.add(client.subscribe('agent-session-update', _onSessionUpdate));
       _unsubs.add(client.subscribe('agent-session-deleted', _onSessionDelete));
       if (_isLibrary && client.supports('chat.library.v1')) {
@@ -608,11 +620,11 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
           agent: current.source,
           cwd: current.folderPath ?? '',
           title: current.title,
-          busy: !_stopping && current.execution == 'working',
+          busy: !_stopping && _turnOpen(current),
           status: 'running',
           hostChatId: current.json['nativeId'] as String?,
         );
-        if (!_stopping) _busy = current.execution == 'working';
+        if (!_stopping) _busy = _turnOpen(current);
         _transcript.replaceHost(loaded);
         _libraryOlder = page['olderCursor'] as String?;
         _hasOlder = !_savedCopy && _libraryOlder != null;
@@ -821,7 +833,10 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
         .map((entry) => entry.value.event)
         .where((e) => e.refId != null && !_resolvedApprovals.contains(e.refId))
         .firstOrNull;
-    if (ask != null) unawaited(_askPermission(ask));
+    // A question is answered on its card in the chat, not with Allow or Deny.
+    if (ask != null && AgentQuestion.of(ask).isEmpty) {
+      unawaited(_askPermission(ask));
+    }
   }
 
   /// Approvals that were already waiting before this screen existed (or
@@ -1252,7 +1267,8 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
     final parsed = AgentEvent.fromJson(ev);
     if (parsed.kind == 'status' &&
         parsed.refId != null &&
-        (parsed.text ?? '').startsWith('Approval ')) {
+        ((parsed.text ?? '').startsWith('Approval ') ||
+            ev['approvalOutcome'] != null)) {
       final settled =
           _pendingApprovals.remove('$sessionId:${parsed.refId}') != null;
       if (sessionId == _active?.agentSessionId && parsed.refId != null) {
@@ -1369,6 +1385,98 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
         curve: Curves.easeOut,
       );
     });
+  }
+
+  void _onLive(Map<String, dynamic> msg) {
+    final id = msg['agentSessionId'];
+    if (id is! String || !mounted) return;
+    final live = msg['live'];
+    if (live is Map) {
+      _liveSteps[id] = Map<String, dynamic>.from(live);
+    } else if (_liveSteps.remove(id) == null) {
+      return;
+    }
+    if (id == _active?.agentSessionId) _transcriptTick.value++;
+  }
+
+  /// The open question of the chat on screen, if its agent is waiting on one.
+  AgentEvent? get _openQuestion => _transcript.host
+      .where(
+        (e) =>
+            e.refId != null &&
+            !_resolvedApprovals.contains(e.refId) &&
+            AgentQuestion.of(e).isNotEmpty,
+      )
+      .lastOrNull;
+
+  /// Null when the PC took it; otherwise what to tell the user.
+  Future<String?> _answerQuestion(
+    String requestId,
+    Map<String, Object>? answers,
+  ) async {
+    final client = _client;
+    final session = _active;
+    if (client == null || session == null || _offline) {
+      return 'No connection to the PC. Try again in a moment.';
+    }
+    try {
+      final result = answers == null
+          ? await client.requestMap('agent.permission', {
+              'agentSessionId': session.agentSessionId,
+              'requestId': requestId,
+              'allow': false,
+            })
+          : await client.requestMap('agent.answerQuestion', {
+              'agentSessionId': session.agentSessionId,
+              'requestId': requestId,
+              'answers': answers,
+            }, const Duration(seconds: 60));
+      if (result['ok'] != true) {
+        return result['reason'] as String? ?? 'The PC did not take the answer.';
+      }
+      if (mounted) setState(() => _resolvedApprovals.add(requestId));
+      return null;
+    } catch (error) {
+      return 'Could not send the answer: $error';
+    }
+  }
+
+  bool get _hasStats {
+    final agent = _active?.agent;
+    return (agent == 'opencode' || agent == 'qwen-box') &&
+        (_client?.supports('agent.opencodeStats') ?? false);
+  }
+
+  Future<void> _showStats() async {
+    final session = _active;
+    final client = _client;
+    if (session == null || client == null) return;
+    final renamable = !_isLibrary || _chatSummary.json['managed'] == true;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      backgroundColor: NX.surface,
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.sizeOf(context).height * 0.85,
+      ),
+      builder: (sheet) => OpencodeStatsSheet(
+        title: session.title,
+        load: () async {
+          final raw = await client.request('agent.opencodeStats', {
+            'agentSessionId': session.agentSessionId,
+            'nativeId': ?session.hostChatId,
+          });
+          return raw is Map ? Map<String, dynamic>.from(raw) : null;
+        },
+        onRename: renamable
+            ? () {
+                Navigator.of(sheet).pop();
+                unawaited(_renameSessionDialog(session));
+              }
+            : null,
+      ),
+    );
   }
 
   Future<void> _submitPermission(String? requestId, bool allow) async {
@@ -1676,10 +1784,7 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
           models: [
             AgentModelOption(id: 'gemini-3.7-flash', name: 'Gemini 3.7 Flash'),
             AgentModelOption(id: 'gemini-3.1-pro', name: 'Gemini 3.1 Pro'),
-            AgentModelOption(
-              id: 'claude-sonnet-4-6',
-              name: 'Sonnet 4.6',
-            ),
+            AgentModelOption(id: 'claude-sonnet-4-6', name: 'Sonnet 4.6'),
             AgentModelOption(id: 'claude-opus-4-6', name: 'Opus 4.6'),
             AgentModelOption(id: 'gpt-oss-120b', name: 'GPT-OSS 120B'),
           ],
@@ -1766,12 +1871,31 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
     }
   }
 
+  /// While the agent waits on one question, a typed message is the answer.
+  Future<bool> _sendAsAnswer() async {
+    final question = _busy ? _openQuestion : null;
+    final text = _input.text.trim();
+    if (question == null || text.isEmpty || _photos.isNotEmpty) return false;
+    final asked = AgentQuestion.of(question);
+    if (asked.length != 1 || !asked.first.custom) return false;
+    _input.clear();
+    final error = await _answerQuestion(question.refId!, {
+      asked.first.key: asked.first.multiple ? [text] : text,
+    });
+    if (error != null && mounted) {
+      if (_input.text.isEmpty) _input.text = text;
+      _toast(error);
+    }
+    return true;
+  }
+
   Future<void> _send() async {
     if (_isLibrary) {
       await _sendLibrary();
       return;
     }
     if (_sending) return;
+    if (await _sendAsAnswer() || !mounted) return;
     if (_busy) {
       final choice = await showDialog<String>(
         context: context,
@@ -3031,6 +3155,9 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
     _streamFlush?.cancel();
     _transcriptTick.dispose();
     _viewTick.dispose();
+    for (final draft in _questionDrafts.values) {
+      draft.dispose();
+    }
     if (_isLibrary) {
       final chat = widget.libraryChat!;
       unawaited(
@@ -3083,7 +3210,9 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
           title: _active == null
               ? const Text('Chats', style: TextStyle(fontSize: 16))
               : InkWell(
-                  onTap: _isLibrary && _chatSummary.json['managed'] != true
+                  onTap: _hasStats
+                      ? _showStats
+                      : _isLibrary && _chatSummary.json['managed'] != true
                       ? null
                       : () => _renameSessionDialog(_active!),
                   borderRadius: BorderRadius.circular(8),
@@ -3110,8 +3239,8 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
                           ),
                         ),
                         const SizedBox(width: 4),
-                        const Icon(
-                          Icons.edit_outlined,
+                        Icon(
+                          _hasStats ? Icons.speed : Icons.edit_outlined,
                           size: 14,
                           color: Colors.white38,
                         ),
@@ -3631,43 +3760,43 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
   /// instead of taking height from the conversation.
   Widget _chatList() {
     return Container(
-        color: _chatBackgroundColor(_active?.agent),
-        child: ListenableBuilder(
-          listenable: _transcriptTick,
-          builder: (context, _) {
-            // Main chat = events without agentId; sub-agents live in the
-            // strip and the agent view.
-            _display = mainTimeline(_transcript.display);
-            final agents = _subagents;
-            final display = splitSpawnCalls(
-              groupAgentDisplay(_display),
-              (ref) => agents.bySpawnRef(ref) != null,
-            );
-            final lead = _hasOlder ? 1 : 0;
-            return ListView.builder(
-              controller: _scroll,
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-              itemCount: lead + display.length + (_busy ? 1 : 0),
-              itemBuilder: (_, index) {
-                if (index < lead) {
-                  return Center(
-                    child: TextButton(
-                      onPressed: _older,
-                      child: const Text('Load earlier messages'),
-                    ),
-                  );
-                }
-                final i = index - lead;
-                if (i >= display.length) {
-                  return _workingRow();
-                }
-                final item = display[i];
-                if (item.tools != null) return _toolGroup(item.tools!);
-                return _bubble(item.event!);
-              },
-            );
-          },
-        ),
+      color: _chatBackgroundColor(_active?.agent),
+      child: ListenableBuilder(
+        listenable: _transcriptTick,
+        builder: (context, _) {
+          // Main chat = events without agentId; sub-agents live in the
+          // strip and the agent view.
+          _display = mainTimeline(_transcript.display);
+          final agents = _subagents;
+          final display = splitSpawnCalls(
+            groupAgentDisplay(_display),
+            (ref) => agents.bySpawnRef(ref) != null,
+          );
+          final lead = _hasOlder ? 1 : 0;
+          return ListView.builder(
+            controller: _scroll,
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+            itemCount: lead + display.length + (_busy ? 1 : 0),
+            itemBuilder: (_, index) {
+              if (index < lead) {
+                return Center(
+                  child: TextButton(
+                    onPressed: _older,
+                    child: const Text('Load earlier messages'),
+                  ),
+                );
+              }
+              final i = index - lead;
+              if (i >= display.length) {
+                return _workingRow();
+              }
+              final item = display[i];
+              if (item.tools != null) return _toolGroup(item.tools!);
+              return _bubble(item.event!);
+            },
+          );
+        },
+      ),
     );
   }
 
@@ -3727,7 +3856,26 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
 
   Widget _workingRow() {
     if (_offline) return _lostTouchRow();
+    if (_openQuestion != null) {
+      return const Padding(
+        key: ValueKey('chat-waiting-answer'),
+        padding: EdgeInsets.symmetric(vertical: 6, horizontal: 4),
+        child: Row(
+          children: [
+            Icon(Icons.help_outline, size: 20, color: NX.waiting),
+            SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Paused until you answer the question above.',
+                style: TextStyle(color: NX.waiting, fontSize: 12.5),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
     final agentId = _active?.agent ?? 'mock';
+    final live = _liveSteps[_active?.agentSessionId];
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
       child: Row(
@@ -3740,12 +3888,19 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
             size: 22,
           ),
           const SizedBox(width: 10),
-          Text(
-            _stopping ? 'Stopping…' : 'Working…',
-            style: const TextStyle(
-              color: Colors.white38,
-              fontSize: 12,
-              fontStyle: FontStyle.italic,
+          Expanded(
+            child: Text(
+              _stopping
+                  ? 'Stopping…'
+                  : live == null
+                  ? 'Working…'
+                  : liveStepLine(live),
+              style: const TextStyle(
+                color: Colors.white38,
+                fontSize: 12,
+                fontStyle: FontStyle.italic,
+                fontFeatures: NX.tabular,
+              ),
             ),
           ),
         ],
@@ -4027,6 +4182,18 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
           return _questionBubble(e, running: false);
         }
         return _toolCard(e, running: false);
+      case 'permission-request' when AgentQuestion.of(e).isNotEmpty:
+        final id = e.refId ?? '${e.seq}';
+        return AgentQuestionCard(
+          key: ValueKey('question-$id'),
+          questions: AgentQuestion.of(e),
+          draft: _questionDrafts.putIfAbsent(id, AgentQuestionDraft.new),
+          open: e.refId != null && !_resolvedApprovals.contains(e.refId),
+          enabled: !_offline && !_savedCopy,
+          background: _panelBackgroundColor(_active?.agent),
+          onAnswer: (answers) => _answerQuestion(id, answers),
+          onSkip: () => _answerQuestion(id, null),
+        );
       case 'permission-request':
         final isPending =
             _active != null &&
@@ -4566,6 +4733,10 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
         n == 'inputprompt';
   }
 
+  static String _optionLabel(Object option) => option is Map
+      ? '${option['label'] ?? option['value'] ?? option['text'] ?? ''}'
+      : '$option';
+
   Widget _questionBubble(AgentEvent e, {required bool running}) {
     final input = e.toolInput ?? '';
     if (input.isEmpty) return _toolCard(e, running: running);
@@ -4591,7 +4762,7 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
                   q['items'];
               if (rawOpts is List) {
                 for (final opt in rawOpts) {
-                  if (opt != null) opts.add(opt.toString());
+                  if (opt != null) opts.add(_optionLabel(opt as Object));
                 }
               }
               parsedQuestions.add({'question': text, 'options': opts});
@@ -4612,7 +4783,7 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
               json['items'];
           if (rawOpts is List) {
             for (final opt in rawOpts) {
-              if (opt != null) opts.add(opt.toString());
+              if (opt != null) opts.add(_optionLabel(opt as Object));
             }
           }
           parsedQuestions.add({'question': text, 'options': opts});
@@ -4665,7 +4836,7 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    running ? 'Needs Your Input' : 'Answered',
+                    running ? 'Needs Your Input' : 'The agent asked',
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w600,

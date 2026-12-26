@@ -694,6 +694,37 @@ export type WsMessage =
   | { type: 'agent-session-update'; session: AgentSessionInfo }
   | { type: 'agent-session-deleted'; agentSessionId: string }
   | { type: 'agent-event'; agentSessionId: string; event: AgentEvent }
+  | { type: 'agent-live'; agentSessionId: string; live: AgentProgress | null }
   | { type: 'activity-update'; record: import('./workspace').ActivityRecord }
   | { type: 'apps-update'; apps: AppInfo[] }
   | { type: 'windows-update'; windows: WindowInfo[] }
+
+/** What a running OpenCode turn is doing right now. Token counts are estimates. */
+export interface AgentProgress {
+  phase: 'waiting' | 'thinking' | 'writing' | 'tool';
+  label: string;
+  since: number;
+  tokens?: number;
+  tokensPerSecond?: number;
+}
+export interface OpencodeSpeed {
+  outputTokens: number;
+  /** Time spent generating, without reading the prompt or running tools. */
+  generateMs: number;
+  steps: number;
+  tokensPerSecond?: number;
+}
+/** Numbers OpenCode recorded for one chat (`agent.opencodeStats`). */
+export interface OpencodeStats {
+  model?: string;
+  variant?: string;
+  running?: boolean;
+  live?: AgentProgress;
+  contextTokens?: number;
+  contextLimit?: number;
+  /** The answer to the last message, over all its steps. */
+  turn?: OpencodeSpeed & { startedAt: number; durationMs?: number; firstTokenMs?: number };
+  total: OpencodeSpeed & { inputTokens: number; cachedTokens: number; toolCalls: number };
+  cost: number;
+  createdAt: number;
+}

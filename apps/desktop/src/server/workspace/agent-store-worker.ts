@@ -74,7 +74,7 @@ self.onmessage = (message: MessageEvent) => {
             try {const parsed=JSON.parse(requestPreview);structuredRequest=!!parsed && typeof parsed==='object' && !Array.isArray(parsed) && Object.keys(parsed).length>0;} catch {}
             const previewComplete=kind==='approval-requested' && structuredRequest && Buffer.byteLength(requestPreview,'utf8')<=2048;
             const preview=boundedUtf8(kind==='approval-requested'?requestPreview:ev.text || entry.info.preview || '',2048);
-            const availableActions=kind==='approval-requested'?(previewComplete?['approve','deny','open']:['deny','open']):['completed','failed'].includes(kind)?['reply','open']:['open'];
+            const availableActions=kind==='approval-requested'?(previewComplete&&ev.toolName!=='question'?['approve','deny','open']:['deny','open']):['completed','failed'].includes(kind)?['reply','open']:['open'];
             const record={ts:ev.ts,hostId:data.hostId,agentSessionId:task,turnId:ev.turnId,eventSeq:ev.seq,kind,requestId:ev.refId,approvalOutcome:ev.approvalOutcome,title:String(entry.info.title || 'Task').slice(0,120),project:String(entry.info.cwd || '').slice(0,256),provider:String(entry.info.agent || '').slice(0,80),taskState:String(entry.info.taskState || ''),preview,previewComplete,availableActions};
             const inserted=db.query('INSERT INTO activity_v2(task,body) VALUES (?,?)').run(task,JSON.stringify(record));
             activity.push({cursor:Number(inserted.lastInsertRowid),...record});

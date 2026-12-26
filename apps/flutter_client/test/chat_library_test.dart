@@ -143,7 +143,10 @@ void main() {
       expect(find.text('Fix login'), findsOneWidget);
       expect(find.text('Mission Control'), findsOneWidget);
       expect(repository.queries.last['sort'], 'monitor');
-      expect(find.textContaining('NexusLink · Ready for review'), findsOneWidget);
+      expect(
+        find.textContaining('NexusLink · Ready for review'),
+        findsOneWidget,
+      );
       await tester.tap(find.text('Projects'));
       await tester.pumpAndSettle();
       expect(find.text('NexusLink'), findsWidgets);
@@ -214,4 +217,114 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Fix login'), findsOneWidget);
   });
+
+  Map<String, dynamic> chat(
+    String id,
+    int hoursAgo, {
+    String source = 'codex',
+  }) => {
+    'id': id,
+    'hostId': 'pc',
+    'source': source,
+    'sourceName': source,
+    'title': 'Chat $id',
+    'activityAt': DateTime.now()
+        .subtract(Duration(hours: hoursAgo))
+        .millisecondsSinceEpoch,
+    'execution': 'idle',
+  };
+
+  Future<void> open(WidgetTester tester, ChatRepository repository) async {
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          chatRepositoryProvider.overrideWithValue(repository),
+          connectionStatusProvider.overrideWithValue(RpcStatus.connected),
+        ],
+        child: const MaterialApp(home: ChatLibraryScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('Done today shows the chats it counts', (tester) async {
+    final repository = RowsRepository([chat('new', 0), chat('old', 72)]);
+    await open(tester, repository);
+    expect(find.text('Chat old'), findsOneWidget);
+    expect(find.bySemanticsLabel(RegExp('^1 Done today')), findsOneWidget);
+    await tester.tap(find.text('Done today'));
+    await tester.pumpAndSettle();
+    expect(find.text('Chat new'), findsOneWidget);
+    expect(find.text('Chat old'), findsNothing);
+  });
+
+  testWidgets('picking an app applies at once and can be undone', (
+    tester,
+  ) async {
+    final repository = RowsRepository([
+      chat('one', 1),
+      chat('two', 2, source: 'opencode'),
+    ]);
+    await open(tester, repository);
+    await tester.tap(find.byTooltip('Filter by app'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('OpenCode'));
+    await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet), findsNothing);
+    expect(find.text('Chat two'), findsOneWidget);
+    expect(find.text('Chat one'), findsNothing);
+    expect(find.text('Only OpenCode'), findsOneWidget);
+    await tester.tap(find.byTooltip('Show all apps'));
+    await tester.pumpAndSettle();
+    expect(find.text('Chat one'), findsOneWidget);
+    await tester.tap(find.byTooltip('Filter by app'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Qwen Docker'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('No Qwen Docker chats yet'), findsOneWidget);
+  });
+
+  testWidgets('scrolling keeps loading while chats change on the PC', (
+    tester,
+  ) async {
+    final repository = RowsRepository([
+      for (var i = 0; i < 90; i++) chat('$i', 100 + i),
+    ]);
+    await open(tester, repository);
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, -9000));
+    await tester.pump();
+    // The oldest chat got a message: every page boundary shifts by one.
+    repository.rows.insert(0, repository.rows.removeLast());
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, -9000));
+    await tester.pumpAndSettle();
+    expect(find.text('Chat 88'), findsOneWidget);
+    expect(find.textContaining('Couldn’t load'), findsNothing);
+    await tester.tap(find.byTooltip('Filter by app'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+}
+
+/// Pages and filters like the PC does.
+class RowsRepository extends FakeRepository {
+  RowsRepository(this.rows);
+  final List<Map<String, dynamic>> rows;
+  @override
+  Future<Map<String, dynamic>> list(
+    Map<String, dynamic> query, {
+    bool folders = false,
+  }) async {
+    final found = [
+      for (final row in rows)
+        if (query['source'] == null || row['source'] == query['source']) row,
+    ];
+    final offset = int.parse(query['cursor'] as String? ?? '0');
+    final end = offset + 50;
+    return {
+      'items': found.skip(offset).take(50).toList(),
+      'nextCursor': end < found.length ? '$end' : null,
+      'sources': [],
+    };
+  }
 }

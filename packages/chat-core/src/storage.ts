@@ -239,7 +239,9 @@ export class LibraryStorage {
     if (query.cursor) {
       let cursor: any;
       try { cursor = JSON.parse(Buffer.from(query.cursor,'base64url').toString()); } catch { throw new Error('Invalid library cursor'); }
-      if (cursor.revision !== revision || cursor.fingerprint !== fingerprint) return { items: [], nextCursor: null, revision, restart: true, sources: this.health() };
+      // A chat that changed since the last page only moves a row; the phone drops repeats.
+      // Starting over instead would make scrolling fail whenever an agent is working.
+      if (cursor.fingerprint !== fingerprint) return { items: [], nextCursor: null, revision, restart: true, sources: this.health() };
       if (!Number.isSafeInteger(cursor.offset) || cursor.offset < 0) throw new Error('Invalid library cursor');
       offset = cursor.offset;
     }

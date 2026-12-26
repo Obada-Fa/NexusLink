@@ -26,6 +26,7 @@ for (const [agent, bin, flag] of [
     const log = join(dir, 'spawned.jsonl');
     writeFileSync(join(dir, bin!), `#!${process.execPath}
 const fs=require('node:fs');
+if(process.argv[2]==='--version'){console.log('1.0.0');process.exit();}
 fs.appendFileSync(${JSON.stringify(log)},JSON.stringify(process.argv.slice(2))+'\\n');
 console.log(JSON.stringify({type:'result',subtype:'success',result:'done'}));
 `, {mode:0o755});

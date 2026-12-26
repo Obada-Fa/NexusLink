@@ -243,10 +243,17 @@ extension AgentMonitorSummary on ChatSummary {
     };
   }
 
+  /// Finished today, whether or not the agent is waiting for a next message.
+  bool doneToday({DateTime? now}) =>
+      !running &&
+      !needsAttention &&
+      activity != null &&
+      chatDateGroup(activity, now: now) == 'Today';
+
   bool matchesMonitor(String filter) => switch (filter) {
     'running' => running,
     'attention' => needsAttention,
-    'recent' => !running && !needsAttention,
+    'recent' => doneToday(),
     _ => true,
   };
 }

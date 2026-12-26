@@ -21,14 +21,17 @@ afterEach(async()=>{
   for(const path of directories.splice(0))rmSync(path,{recursive:true,force:true});
 });
 describe('chat library index',()=>{
-  test('orders mixed providers, keeps identical titles separate, and restarts expired cursors',()=>{
+  test('orders mixed providers, keeps identical titles separate, and keeps paging while chats change',()=>{
     const store=storage();
     store.upsert([row('a',1),row('b',3,'claude'),row('c',2)]);
     const first=store.page({limit:2});
     expect(first.items.map((item:any)=>item.id)).toEqual(['b','c']);
     expect(store.page({limit:2,cursor:first.nextCursor!}).items.map((item:any)=>item.id)).toEqual(['a']);
     store.upsert([row('d',4)]);
-    expect(store.page({cursor:first.nextCursor!}).restart).toBe(true);
+    const next=store.page({limit:2,cursor:first.nextCursor!});
+    expect(next.restart).toBeUndefined();
+    expect(next.items.map((item:any)=>item.id)).toEqual(['c','a']);
+    expect(store.page({limit:2,source:'claude',cursor:first.nextCursor!}).restart).toBe(true);
     expect(store.page({query:'SAME TITLE'}).items).toHaveLength(4);
     expect(store.page({source:'claude'}).items).toHaveLength(1);
   });

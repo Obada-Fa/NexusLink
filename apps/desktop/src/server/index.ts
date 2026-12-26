@@ -1,6 +1,6 @@
 import { getCursorHint } from './handlers/cursor';
 import { initializeAgentStore, storedHistory, storedActivity, storedActivityV2, activityOperation, setActivityBroadcast, closeAgentStore, flushAgents } from './workspace/agent-store';
-import { archiveAgentSession, pendingAgentApprovals } from './handlers/agents';
+import { archiveAgentSession, pendingAgentApprovals, opencodeSessionStats, answerAgentQuestion } from './handlers/agents';
 import { enroll, resume, accessToken, hostId, WorkspaceError, stringParam, isPrivatePeer } from './workspace/security';
 import { workspaceRequest, validateRequest, once } from './workspace/protocol';
 import { createChatLibrary } from './workspace/chat-library';
@@ -482,6 +482,10 @@ export async function startRpcServer(port = 45678, hostname?: string) {
         break;
       case 'agent.pendingApprovals':
         result=pendingAgentApprovals(stringParam(params,'agentSessionId')); break;
+      case 'agent.opencodeStats':
+        result=opencodeSessionStats(params); break;
+      case 'agent.answerQuestion':
+        result=await answerAgentQuestion(stringParam(params,'agentSessionId'),stringParam(params,'requestId'),params.answers); break;
       case 'agent.historyPage':
         result=await storedHistory(stringParam(params,'agentSessionId'),params); break;
       case 'agent.archive':

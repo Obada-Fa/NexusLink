@@ -183,7 +183,7 @@ class NotificationService {
             ? event.toolName ?? 'Action'
             : '${event.toolName ?? 'Action'} · $agentName',
         sessionTitle: sessionTitle,
-        input: event.toolInput,
+        input: event.toolName == 'question' ? event.text : event.toolInput,
       );
     } else if (event.kind == 'error') {
       final raw = (event.text ?? '').trim();

@@ -52,6 +52,8 @@ export interface WorkspaceRpc {
   'transfer.authorize': {params:{path:string};result:{token:string;expires:number;path:string;size:number}};
   'agent.historyPage': {params:{agentSessionId:string;beforeSeq?:number;afterSeq?:number;limit?:number};result:{events:AgentEvent[];oldestSeq:number|null;latestSeq:number|null;hasMore:boolean}};
   'agent.pendingApprovals': {params:{agentSessionId:string};result:AgentEvent[]};
+  'agent.opencodeStats': {params:{agentSessionId?:string;nativeId?:string};result:import('./index').OpencodeStats|null};
+  'agent.answerQuestion': {params:{agentSessionId:string;requestId:string;answers:Record<string,string|string[]>};result:{ok:boolean;reason?:string}};
   'agent.archive': {params:{agentSessionId:string;archived?:boolean};result:{ok:boolean}};
   'activity.snapshot': {params:{cursor?:number};result:{sessions:AgentSessionInfo[];cursor:number;events:Array<{cursor:number;type:'agent-event';agentSessionId:string;event:Pick<AgentEvent,'seq'|'ts'|'kind'|'turnId'|'refId'>}>}};
   'activity.snapshotV2': {params:{cursor?:number;throughCursor?:number};result:ActivitySnapshotV2};
@@ -61,5 +63,5 @@ export interface WorkspaceRpc {
 export const WORKSPACE_METHODS = [
   'session.hello','session.enroll','session.resume','session.getCapabilities','session.subscribe',
   'terminal.list','terminal.attach','terminal.detach','fs.readText','fs.writeText','fs.listPage','fs.rename',
-  'fs.gitChanges','fs.gitDiff','transfer.authorize','agent.historyPage','agent.pendingApprovals','agent.archive','activity.snapshot','activity.snapshotV2','activity.action','activity.actionStatus',
+  'fs.gitChanges','fs.gitDiff','transfer.authorize','agent.historyPage','agent.pendingApprovals','agent.opencodeStats','agent.answerQuestion','agent.archive','activity.snapshot','activity.snapshotV2','activity.action','activity.actionStatus',
 ] as const satisfies readonly (keyof WorkspaceRpc)[];

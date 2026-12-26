@@ -1,9 +1,14 @@
 import { sessionActivity } from '../workspace/session-activity';
+import { OpencodeProgress } from '../workspace/opencode-progress';
+import { OpencodeTurn, opencodeCliClient } from '../workspace/opencode-turn';
+import type { OpencodeQuestion } from '../workspace/opencode-turn';
+import { readOpencodeStats, validOpencodeSession } from '../workspace/opencode-stats';
 import { persistAgent, loadedAgentRows } from '../workspace/agent-store';
 import { CodexAppServer } from '../../../../../packages/chat-core/src/providers/codex';
 import { clip, describeTool } from '../../../../../packages/chat-core/src/providers/live';
 import { roots as providerRoots } from '../../../../../packages/chat-core/src/paths';
 import type { ChatLive } from '../../../../../packages/rpc-types/src/chat';
+import type { OpencodeStats } from '../../../../../packages/rpc-types/src/index';
 // Agent gateway: run AI coding agents (Claude Code, Cursor CLI, OpenCode,
 // Antigravity) on the host and expose them to the phone as chat sessions with a
 // normalized event stream — the phone renders a native chat UI, never a terminal.
@@ -13,9 +18,10 @@ import type { ChatLive } from '../../../../../packages/rpc-types/src/chat';
 // phone can replay history via agent.history) and pushed live as
 // `agent-event` WebSocket messages.
 
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, delimiter, isAbsolute, join, resolve, sep } from 'node:path';
 import type {
   AgentCapabilities,
   AgentEvent,
@@ -608,6 +614,12 @@ export function fetchOpencodeGoStatus(bin: string): 'go' | 'byok' | 'unknown' {
 
 /** Thinking variants each OpenCode model accepts; any other one fails the turn. */
 const opencodeVariants = new Map<string, string[]>(); // keyed by provider/model
+/** Context window each OpenCode model has, for the chat's stats. */
+const opencodeContext = new Map<string, number>(); // keyed by provider/model
+function rememberContext(id: string, model: unknown): void {
+  const context = (model as { limit?: { context?: unknown } } | null)?.limit?.context;
+  if (typeof context === 'number' && context > 0) opencodeContext.set(id, context);
+}
 
 /** `opencode api model.list` → picker rows, plus the variants each model accepts. */
 export function parseOpencodeModelInfo(text: string): { models: AgentModelOption[]; variants: Map<string, string[]> } {
@@ -619,6 +631,7 @@ export function parseOpencodeModelInfo(text: string): { models: AgentModelOption
     if (typeof row?.providerID !== 'string' || typeof row.id !== 'string' || row.enabled === false) continue;
     const id = `${row.providerID}/${row.id}`;
     models.push({ id, name: typeof row.name === 'string' && row.name ? row.name : row.id });
+    rememberContext(id, row);
     variants.set(id, (Array.isArray(row.variants) ? row.variants : [])
       .map((v: { id?: unknown }) => v?.id).filter((v: unknown): v is string => typeof v === 'string'));
   }
@@ -637,6 +650,7 @@ export function parseQwenBoxModels(text: string): { models: AgentModelOption[]; 
     for (const [model, info] of Object.entries(def.models ?? {})) {
       const id = `${provider}/${model}`;
       models.push({ id, name: info.name || model });
+      rememberContext(id, info);
       variants.set(id, Object.keys(info.variants ?? {}));
     }
   }
@@ -1033,6 +1047,8 @@ export function claudeUserContent(
 // ---------------------------------------------------------------------------
 
 interface AgentSession {
+  /** Live step of a running OpenCode turn; gone when the turn ends. */
+  progress?: OpencodeProgress;
   info: AgentSessionInfo;
   history: AgentEvent[];
   adapter: AgentAdapter;
@@ -1357,7 +1373,8 @@ function emit(session: AgentSession, event: Omit<AgentEvent, 'seq' | 'ts'>): voi
       });
     } else if (full.kind === 'permission-request') {
       const title = `Action Required (${session.info.title || session.info.agent})`;
-      const body = full.text || `Allow ${full.toolName ?? 'action'}?`;
+      // A push leaves the PC through a public relay; a question's text stays here.
+      const body = full.toolName === QUESTION_TOOL ? 'A question is waiting for your answer. Open the chat.' : full.text || `Allow ${full.toolName ?? 'action'}?`;
       void sendAgentPushNotification({
         title,
         body: body.slice(0, 200),
@@ -1898,7 +1915,10 @@ export function agentSessionLive(agentSessionId: string): ChatLive | undefined {
   }
   const last = recent.at(-1);
   const current = waiting ?? open;
-  const described = current
+  const progress = waiting ? undefined : session.progress;
+  const described = progress
+    ? { step: progress.current().label, activity: progress.activity }
+    : current
     ? describeTool(current.toolName ?? 'tool', current.toolInput)
     : last?.kind === 'thinking' ? { step: 'Thinking', activity: 'thinking' } : { step: lastText ? 'Responding' : 'Thinking', activity: lastText ? 'responding' : 'thinking' };
   const live: ChatLive = {
@@ -1914,6 +1934,35 @@ export function agentSessionLive(agentSessionId: string): ChatLive | undefined {
   const text = clip(lastText);
   if (text) live.lastText = text;
   return live;
+}
+
+/** The database behind an OpenCode chat; a Qwen Docker folder has its own. */
+function opencodeDbPath(agent: string, cwd: string): string {
+  if (agent !== 'qwen-box') return join(providerRoots().opencode, 'opencode.db');
+  let folder = cwd;
+  try { folder = realpathSync(cwd); } catch { /* the folder is gone; its chats may not be */ }
+  const key = createHash('sha256').update(folder).digest('hex').slice(0, 12);
+  return join(homedir(), '.local', 'share', 'qwen-box', 'homes', key, '.local', 'share', 'opencode', 'opencode.db');
+}
+
+/** Tokens, speed and context use of one OpenCode or Qwen Docker chat. */
+export function opencodeSessionStats(params: { agentSessionId?: unknown; nativeId?: unknown }): OpencodeStats | null {
+  loadAgentSessionsFromDisk();
+  const session = typeof params.agentSessionId === 'string' ? agentSessions.get(params.agentSessionId) : undefined;
+  if (session && session.info.agent !== 'opencode' && session.info.agent !== 'qwen-box') return null;
+  const id = session?.info.hostChatId ?? params.nativeId;
+  if (!validOpencodeSession(id)) return null;
+  const agent = session?.info.agent ?? 'opencode';
+  const stats = readOpencodeStats(opencodeDbPath(agent, session?.info.cwd ?? ''), id);
+  if (!stats) return null;
+  const limit = stats.model ? opencodeContext.get(stats.model) : undefined;
+  if (limit) stats.contextLimit = limit;
+  else void refreshAgentModels(agent);
+  if (session?.info.busy) {
+    stats.running = true;
+    if (session.progress) stats.live = session.progress.current();
+  }
+  return stats;
 }
 
 export function renameAgentSession(
@@ -1982,6 +2031,32 @@ export function closeAgentSession(agentSessionId: string): { ok: boolean } {
 }
 
 /** ACP-shaped session/request_permission response from the phone. */
+/** The tool name of an agent's question; its toolInput is `{questions: OpencodeQuestion[]}`. */
+const QUESTION_TOOL = 'question';
+
+function settleQuestion(session: AgentSession, requestId: string, outcome: AgentEvent['approvalOutcome'], text: string): void {
+  pendingApprovalEvents.get(session.info.agentSessionId)?.delete(requestId);
+  session.info.taskState = pendingAgentApprovals(session.info.agentSessionId).length ? 'waiting' : session.info.busy ? 'running' : 'idle';
+  emit(session, { kind: 'status', refId: requestId, approvalOutcome: outcome, text });
+}
+
+/** Pass the user's answers to the question an agent is waiting on. */
+export async function answerAgentQuestion(agentSessionId: string, requestId: string, answers: unknown): Promise<{ ok: boolean; reason?: string }> {
+  const session = agentSessions.get(agentSessionId);
+  const asked = pendingApprovalEvents.get(agentSessionId)?.get(requestId);
+  if (!session || !asked || !(session.adapter instanceof OpenCodeAdapter)) return { ok: false, reason: 'This question is already closed.' };
+  const reason = await session.adapter.answer(requestId, answers);
+  if (reason) return { ok: false, reason };
+  const given = answers as Record<string, string | string[]>;
+  const { questions } = JSON.parse(asked.toolInput ?? '{}') as { questions: OpencodeQuestion[] };
+  const lines = questions.map((q) => {
+    const values = [given[q.key] ?? []].flat().map((v) => q.options.find((o) => o.value === v)?.label ?? v);
+    return `${q.header ?? q.question}: ${values.join(', ')}`;
+  });
+  settleQuestion(session, requestId, 'allowed', `You answered. ${lines.join(' · ')}`);
+  return { ok: true };
+}
+
 export function resolveAgentPermission(
   agentSessionId: string,
   requestId: string,
@@ -1989,7 +2064,15 @@ export function resolveAgentPermission(
 ): { ok: boolean; reason?: string } {
   const session = agentSessions.get(agentSessionId);
   if (!session) return { ok: false, reason: 'unknown session' };
-  if (!pendingApprovalEvents.get(agentSessionId)?.has(requestId)) return {ok:false,reason:'request already expired'};
+  const asked = pendingApprovalEvents.get(agentSessionId)?.get(requestId);
+  if (!asked) return {ok:false,reason:'request already expired'};
+  if (asked.toolName === QUESTION_TOOL && session.adapter instanceof OpenCodeAdapter) {
+    // "Allow" from a notification or an older app says nothing about which answer.
+    if (allow) return { ok: false, reason: 'This is a question. Open the chat in the latest Nexus Link app to pick an answer.' };
+    settleQuestion(session, requestId, 'denied', 'You skipped the question. The agent decides for itself.');
+    session.adapter.permission(requestId, false);
+    return { ok: true };
+  }
   const pending = session.pendingPermissions.get(requestId);
   if (pending) {
     clearPermissionTimeout(agentSessionId, requestId);
@@ -3840,11 +3923,13 @@ class CursorAdapter implements AgentAdapter {
 }
 
 // ---------------------------------------------------------------------------
-// OpenCode adapter — `opencode run --format json` per prompt, resumed with
-// --session; also drives `qwen-box`, the same CLI in a container. JSONL events are step_start / text / tool_use / step_finish.
+// OpenCode adapter; also drives `qwen-box`, the same CLI in a container. v2 goes
+// through workspace/opencode-turn.ts. Older versions run `opencode run --format json`
+// per prompt, resumed with --session: JSONL step_start / text / tool_use / step_finish.
 // ---------------------------------------------------------------------------
 
-class OpenCodeAdapter implements AgentAdapter {
+/** OpenCode before v2, which has no interface to talk to: one `run` per message. */
+class OpenCodeRunAdapter implements AgentAdapter {
   private proc: Proc | null = null;
   private streamGen = 0;
   private ocSession: string | null = null;
@@ -3853,6 +3938,8 @@ class OpenCodeAdapter implements AgentAdapter {
   private streamedText = false;
 
   constructor(private session: AgentSession, private cli: 'opencode' | 'qwen-box' = 'opencode') {}
+
+  get chatId(): string | null { return this.ocSession; }
 
   bindHostChat(id: string): void {
     this.ocSession = id;
@@ -3955,6 +4042,182 @@ class OpenCodeAdapter implements AgentAdapter {
   close(): void {
     this.cancel();
   }
+}
+
+/** Whether this CLI has the v2 interface; asked once per program and version. */
+const opencodeV2 = new Map<string, boolean>();
+async function speaksOpencodeV2(bin: string, cwd: string): Promise<boolean> {
+  let key = bin;
+  try { key += statSync(bin).mtimeMs; } catch { /* found through PATH only */ }
+  const known = opencodeV2.get(key);
+  if (known !== undefined) return known;
+  const proc = Bun.spawn(spawnArgv([bin, '--version']), { cwd, env: hostEnv(), stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', timeout: 60_000 });
+  const [text, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+  const version = /(\d+)\.\d+\.\d+/.exec(text);
+  // No version means the program did not start; its own error comes from the turn itself.
+  if (code !== 0 || !version) return false;
+  const v2 = Number(version[1]) >= 2;
+  opencodeV2.set(key, v2);
+  return v2;
+}
+
+/**
+ * OpenCode and Qwen Docker. v2 is driven through its own interface, so the
+ * agent's questions reach the phone and the answers reach the agent.
+ */
+class OpenCodeAdapter implements AgentAdapter {
+  private turn: OpencodeTurn | undefined;
+  private stopping: Promise<void> | undefined;
+  private legacy: OpenCodeRunAdapter | undefined;
+  private chat: string | null = null;
+  private generation = 0;
+  private endProgress: (() => void) | undefined;
+
+  constructor(private session: AgentSession, private cli: 'opencode' | 'qwen-box' = 'opencode') {}
+
+  bindHostChat(id: string): void { this.chat = id; }
+
+  prompt(text: string, opts?: AdapterPromptOpts): void {
+    this.cancel();
+    const session = this.session;
+    if (this.cli === 'qwen-box' && opts?.imagePaths?.length) {
+      setBusy(session, false);
+      emit(session, {
+        kind: 'error',
+        text: 'Qwen Docker cannot open photos from the phone: its container only sees the project folder. Send the message without the photo, or put the picture in the project folder.',
+      });
+      return;
+    }
+    const generation = this.generation;
+    const bin = resolveBin(this.cli) ?? this.cli;
+    void (async () => {
+      const v2 = await speaksOpencodeV2(bin, session.info.cwd).catch(() => false);
+      await this.stopping?.catch(() => {});
+      if (generation !== this.generation) return;
+      if (!v2) {
+        this.legacy ??= new OpenCodeRunAdapter(session, this.cli);
+        const known = this.legacy.chatId ?? this.chat ?? session.info.hostChatId;
+        if (known) this.legacy.bindHostChat(known);
+        this.legacy.prompt(text, opts);
+        return;
+      }
+      await this.startTurn(generation, bin, text, opts);
+    })();
+  }
+
+  private async startTurn(generation: number, bin: string, text: string, opts?: AdapterPromptOpts): Promise<void> {
+    const session = this.session;
+    const id = session.info.agentSessionId;
+    const current = () => generation === this.generation;
+    const model = opts?.model && opts.model !== 'default' ? opts.model : undefined;
+    const progress = this.showProgress();
+    const turn = new OpencodeTurn(
+      opencodeCliClient((args) => spawnArgv([bin, ...args]), session.info.cwd, hostEnv()),
+      {
+        text,
+        session: this.chat ?? session.info.hostChatId,
+        directory: this.cli === 'qwen-box' ? qwenBoxFolder(session.info.cwd) : session.info.cwd,
+        model,
+        variant: model ? opencodeVariant(opts?.thinking, opencodeVariants.get(model)) : undefined,
+        plan: opts?.mode === 'plan',
+        imagePaths: opts?.imagePaths,
+        // Ask turns reach this adapter only after whole-turn approval in Nexus.
+        autoApprove: !!opts?.permissionMode,
+      },
+      {
+        session: (chat) => {
+          if (!current()) return;
+          this.chat = chat;
+          if (session.info.hostChatId === chat) return;
+          session.info.hostChatId = chat;
+          saveAgentSessionsToDisk();
+          broadcast({ type: 'agent-session-update', session: { ...session.info } });
+        },
+        emit: (event) => { if (current()) emit(session, event); },
+        observe: (event) => { if (current() && progress.feed(event)) silentTouch(session); },
+        ask: (requestId, questions) => {
+          if (!current()) return;
+          progress.waitForUser();
+          // Same path as an approval, so it also notifies and shows under "Needs you".
+          emit(session, {
+            kind: 'permission-request', refId: requestId, toolName: QUESTION_TOOL,
+            toolInput: JSON.stringify({ questions }),
+            text: questions.map((q) => q.question).join('\n'),
+          });
+        },
+        settled: (requestId, outcome) => {
+          if (current() && pendingApprovalEvents.get(id)?.has(requestId)) settleQuestion(session, requestId, outcome === 'answered' ? 'allowed' : 'canceled', outcome === 'answered' ? 'Answered on the PC.' : 'The question was withdrawn.');
+        },
+        resumed: () => {
+          if (!current()) return;
+          session.info.taskState = 'running';
+          this.showProgress(progress);
+          setBusy(session, true);
+        },
+        end: (error) => {
+          if (!current()) return;
+          this.endProgress?.();
+          for (const event of pendingAgentApprovals(id)) settleQuestion(session, event.refId!, 'canceled', 'The question was withdrawn.');
+          setBusy(session, false);
+          emit(session, error === undefined ? { kind: 'result', text: '' } : { kind: 'error', text: error });
+        },
+      },
+    );
+    this.turn = turn;
+    await turn.start();
+  }
+
+  /** Send the running step to the phone once a second while it changes. */
+  private showProgress(progress = new OpencodeProgress(Date.now())): OpencodeProgress {
+    this.endProgress?.();
+    const session = this.session;
+    const agentSessionId = session.info.agentSessionId;
+    session.progress = progress;
+    let sent = '', sentAt = 0;
+    const timer = setInterval(() => {
+      const live = progress.current();
+      const text = JSON.stringify(live);
+      // Repeated now and then, for a phone that has just reconnected.
+      if (text === sent && Date.now() - sentAt < 5000) return;
+      sent = text;
+      sentAt = Date.now();
+      broadcast({ type: 'agent-live', agentSessionId, live });
+    }, 1000);
+    timer.unref?.();
+    this.endProgress = () => {
+      this.endProgress = undefined;
+      clearInterval(timer);
+      if (session.progress === progress) delete session.progress;
+      broadcast({ type: 'agent-live', agentSessionId, live: null });
+    };
+    return progress;
+  }
+
+  async answer(requestId: string, answers: unknown): Promise<string | undefined> {
+    return this.turn ? this.turn.answer(requestId, answers) : 'This question is already closed.';
+  }
+
+  /** A question has no yes: refusing it means going on without an answer. */
+  permission(requestId: string, allow: boolean): void {
+    if (!allow) this.turn?.skip(requestId);
+  }
+
+  cancel(): void {
+    this.generation += 1;
+    this.endProgress?.();
+    this.legacy?.cancel();
+    if (this.turn) this.stopping = this.turn.stop();
+    this.turn = undefined;
+  }
+
+  close(): void { this.cancel(); }
+}
+
+/** Where a Qwen Docker container sees the project folder. */
+function qwenBoxFolder(cwd: string): string {
+  let folder = cwd;
+  try { folder = realpathSync(cwd); } catch { /* the turn itself will say it is gone */ }
+  return `/work/${basename(folder).replace(/[^\p{L}\p{N}\-_.]/gu, '-')}`;
 }
 
 // ---------------------------------------------------------------------------

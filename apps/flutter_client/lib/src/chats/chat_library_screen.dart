@@ -180,7 +180,14 @@ class _ChatLibraryScreenState extends ConsumerState<ChatLibraryScreen>
         return;
       }
       if (page['restart'] == true) {
-        if (restarts >= 2) throw StateError('Library changed during refresh');
+        // The list moved on while it was being read; what is shown stays.
+        if (restarts >= 2) {
+          setState(() {
+            _loading = false;
+            _moreLoading = false;
+          });
+          return;
+        }
         _cursor = null;
         await _load(quiet: true, restarts: restarts + 1);
         return;
@@ -198,17 +205,13 @@ class _ChatLibraryScreenState extends ConsumerState<ChatLibraryScreen>
             'cursor': page['nextCursor'],
           }, folders: _folders);
           if (!mounted || generation != _generation) return;
-          if (next['restart'] == true) {
-            if (restarts >= 2) {
-              throw StateError('Library changed during refresh');
-            }
-            await _load(quiet: true, restarts: restarts + 1);
-            return;
-          }
+          if (next['restart'] == true) break;
+          // A chat that moved between two pages shows up in both.
+          final ids = rows.map((row) => row['id']).toSet();
           rows.addAll(
-            (next['items'] as List).map(
-              (row) => Map<String, dynamic>.from(row as Map),
-            ),
+            (next['items'] as List)
+                .map((row) => Map<String, dynamic>.from(row as Map))
+                .where((row) => ids.add(row['id'])),
           );
           page = next;
         }
@@ -272,58 +275,68 @@ class _ChatLibraryScreenState extends ConsumerState<ChatLibraryScreen>
   Future<void> _filters() async {
     await showModalBottomSheet<void>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, update) => SafeArea(
-          child: ListView(
-            shrinkWrap: true,
-            children: [
-              const ListTile(title: Text('Filter chats')),
-              RadioGroup<String>(
-                groupValue: _source ?? '',
-                onChanged: (value) =>
-                    update(() => _source = value == '' ? null : value),
-                child: Column(
-                  children: [
-                    for (final source in <String?>[
-                      null,
-                      'codex',
-                      'claude',
-                      'cursor',
-                      'opencode',
-                      'qwen-box',
-                      'antigravity',
-                      'mock',
-                    ])
-                      RadioListTile<String>(
-                        title: Text(
-                          source == null
-                              ? 'All apps'
-                              : {
-                                  'codex': 'Codex',
-                                  'claude': 'Claude',
-                                  'cursor': 'Cursor',
-                                  'opencode': 'OpenCode',
-                                  'qwen-box': 'Qwen Docker',
-                                  'antigravity': 'Antigravity',
-                                  'mock': 'NexusLink',
-                                }[source]!,
-                        ),
-                        value: source ?? '',
-                      ),
-                  ],
-                ),
+      isScrollControlled: true,
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.sizeOf(context).height * 0.85,
+      ),
+      builder: (ctx) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            const ListTile(title: Text('Filter chats')),
+            RadioGroup<String>(
+              groupValue: _source ?? '',
+              onChanged: (value) {
+                Navigator.pop(ctx);
+                _applyFilter(source: value == '' ? null : value);
+              },
+              child: Column(
+                children: [
+                  for (final MapEntry(key: source, value: name)
+                      in _appNames.entries)
+                    RadioListTile<String>(title: Text(name), value: source),
+                ],
               ),
-              SwitchListTile(
-                title: const Text('Hidden chats'),
-                value: _archived,
-                onChanged: (value) => update(() => _archived = value),
-              ),
-            ],
-          ),
+            ),
+            SwitchListTile(
+              title: const Text('Hidden chats'),
+              value: _archived,
+              onChanged: (value) {
+                Navigator.pop(ctx);
+                _applyFilter(source: _source, archived: value);
+              },
+            ),
+          ],
         ),
       ),
     );
-    await _load();
+  }
+
+  static const _appNames = {
+    '': 'All apps',
+    'codex': 'Codex',
+    'claude': 'Claude',
+    'cursor': 'Cursor',
+    'opencode': 'OpenCode',
+    'qwen-box': 'Qwen Docker',
+    'antigravity': 'Antigravity',
+    'mock': 'NexusLink',
+  };
+
+  /// Takes effect at once: the old rows go, so a slow answer from the PC never
+  /// looks like the filter did nothing.
+  void _applyFilter({required String? source, bool? archived}) {
+    final hidden = archived ?? _archived;
+    if (source == _source && hidden == _archived) return;
+    setState(() {
+      _source = source;
+      _archived = hidden;
+      _items = [];
+      _cursor = null;
+      _error = null;
+    });
+    if (_scroll.hasClients) _scroll.jumpTo(0);
+    unawaited(_load());
   }
 
   Future<bool> _confirm(String title, String body, String action) async =>
@@ -736,19 +749,20 @@ class _ChatLibraryScreenState extends ConsumerState<ChatLibraryScreen>
         .where((c) => !blocked(c) && !c.running && !c.yourTurn)
         .toList();
     final now = DateTime.now();
-    final doneToday = rest.where((c) {
-      final t = c.activity?.toLocal();
-      return t != null &&
-          t.year == now.year &&
-          t.month == now.month &&
-          t.day == now.day;
-    }).length;
+    final doneToday = all
+        .where((c) => !blocked(c) && c.doneToday(now: now))
+        .length;
+    // The counter and what it shows are the same chats.
+    if (_monitorFilter == 'recent') {
+      turn.removeWhere((c) => !c.doneToday(now: now));
+      rest.removeWhere((c) => !c.doneToday(now: now));
+    }
     final scanning = _health.any((row) => row['state'] == 'scanning');
     final showAttention =
         _monitorFilter == 'all' || _monitorFilter == 'attention';
     final showRunning = _monitorFilter == 'all' || _monitorFilter == 'running';
     final showRecent = _monitorFilter == 'all' || _monitorFilter == 'recent';
-    final emptyText = _search.text.isNotEmpty || _source != null
+    final emptyText = _search.text.isNotEmpty
         ? 'No matching chats'
         : scanning
         ? 'Still finding chats on your PC…'
@@ -758,6 +772,15 @@ class _ChatLibraryScreenState extends ConsumerState<ChatLibraryScreen>
         ? 'No agents working right now'
         : _monitorFilter == 'attention'
         ? 'All caught up — nothing needs you'
+        : _monitorFilter == 'recent'
+        ? 'Nothing finished today yet'
+        : _source == 'qwen-box'
+        ? 'No Qwen Docker chats yet. Start one here with New chat; chats '
+              'started in a terminal on the PC are not listed.'
+        : _source != null
+        ? 'No ${_appNames[_source]} chats found'
+        : _archived
+        ? 'No hidden chats'
         : 'No conversations yet';
 
     final slivers = <Widget>[
@@ -846,6 +869,30 @@ class _ChatLibraryScreenState extends ConsumerState<ChatLibraryScreen>
             done: doneToday,
             filter: _monitorFilter,
             onFilter: (f) => setState(() => _monitorFilter = f),
+          ),
+        ),
+      if (_source != null || _archived)
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(NX.pad, 8, NX.pad, 0),
+            child: Wrap(
+              spacing: 8,
+              children: [
+                if (_source != null)
+                  InputChip(
+                    label: Text('Only ${_appNames[_source] ?? _source}'),
+                    deleteButtonTooltipMessage: 'Show all apps',
+                    onDeleted: () => _applyFilter(source: null),
+                  ),
+                if (_archived)
+                  InputChip(
+                    label: const Text('Hidden chats'),
+                    deleteButtonTooltipMessage: 'Back to normal chats',
+                    onDeleted: () =>
+                        _applyFilter(source: _source, archived: false),
+                  ),
+              ],
+            ),
           ),
         ),
       if (widget.folder?.path != null)

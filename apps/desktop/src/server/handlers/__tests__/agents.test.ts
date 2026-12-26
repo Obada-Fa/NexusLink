@@ -696,6 +696,7 @@ describe('CLI stream parsers', () => {
     const log = join(dir, 'log');
     for (const bin of ['opencode', 'qwen-box']) {
       writeFileSync(join(dir, bin), `#!${process.execPath}
+if (process.argv[2] === '--version') { console.log('1.0.0'); process.exit(); }
 const fs = require('node:fs');
 const note = (t) => fs.appendFileSync(${JSON.stringify(log)}, t + '\\n');
 for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => { note(s); setTimeout(() => process.exit(0), 300); });

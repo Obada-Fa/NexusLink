@@ -107,7 +107,7 @@ export function describeTool(rawName: string, rawInput: unknown): { step: string
     return { step: d ? `Delegating: ${d.slice(0, 60)}` : 'Delegating to a sub-agent…', activity: 'working' };
   }
   if (/^(todowrite|taskcreate|taskupdate|update_plan|manage_task|tasklist)$/.test(short)) return { step: 'Updating the plan', activity: 'thinking' };
-  if (/^(askuserquestion|ask_question|request_user_input|request_user_input_async|ask_user|ask_permission)$/.test(short)) return { step: 'Asking you a question', activity: 'waiting' };
+  if (/^(askuserquestion|question|ask_question|request_user_input|request_user_input_async|ask_user|ask_permission)$/.test(short)) return { step: 'Asking you a question', activity: 'waiting' };
   if (short === 'exitplanmode') return { step: 'Waiting for plan approval', activity: 'waiting' };
   if (/browser|chrome|cua|computer|navigate|screenshot/.test(name)) return { step: action || 'Using the browser', activity: 'browsing' };
   if (/^(wait|sleep|schedule|monitor)$/.test(short)) return { step: action || 'Waiting for a running task', activity: 'running-command' };
