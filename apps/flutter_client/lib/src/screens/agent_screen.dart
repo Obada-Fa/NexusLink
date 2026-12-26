@@ -184,6 +184,11 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
 
   RpcClient? get _client => ref.read(activeClientProvider);
 
+  /// The link to the PC is down, so [_busy] is only what the phone last heard.
+  /// The turn may have ended since; nothing may look live until it reconnects.
+  bool get _offline =>
+      ref.read(connectionStatusProvider) != RpcStatus.connected;
+
   @override
   void setState(VoidCallback fn) {
     super.setState(fn);
@@ -3057,6 +3062,8 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
         unawaited(_onForeground(syncTranscript: true));
       }
     });
+    // Rebuild when the link drops or returns: "Working…" depends on it.
+    ref.watch(connectionStatusProvider);
     return PopScope(
       canPop: _isLibrary || widget.initialTaskId != null || _active == null,
       onPopInvokedWithResult: (didPop, _) {
@@ -3091,7 +3098,7 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
                         AgentActivityIcon(
                           agentId: _active!.agent,
                           icon: _active!.icon,
-                          active: _busy,
+                          active: _busy && !_offline,
                           size: 20,
                         ),
                         const SizedBox(width: 8),
@@ -3550,7 +3557,9 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
     final live = _isLibrary ? _chatSummary.live : null;
     return Column(
       children: [
-        if (ChatLiveHeader.shows(live)) ChatLiveHeader(live: live!),
+        // Its timer would keep counting on a state nobody confirms any more.
+        if (!_offline && ChatLiveHeader.shows(live))
+          ChatLiveHeader(live: live!),
         Expanded(
           child: Stack(
             children: [
@@ -3717,6 +3726,7 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
   }
 
   Widget _workingRow() {
+    if (_offline) return _lostTouchRow();
     final agentId = _active?.agent ?? 'mock';
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
@@ -3742,6 +3752,26 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
       ),
     );
   }
+
+  /// Stands in for "Working…" while the PC can't be reached.
+  Widget _lostTouchRow() => const Padding(
+    key: ValueKey('chat-lost-touch'),
+    padding: EdgeInsets.symmetric(vertical: 6, horizontal: 4),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(Icons.cloud_off_outlined, size: 20, color: NX.waiting),
+        SizedBox(width: 10),
+        Expanded(
+          child: Text(
+            'No connection to the PC. This was working when the phone lost '
+            'touch, and may have finished since. Reconnecting…',
+            style: TextStyle(color: NX.textDim, fontSize: 12.5),
+          ),
+        ),
+      ],
+    ),
+  );
 
   Color _agentBubbleColor(String? agentId) {
     switch (agentId) {
@@ -4200,7 +4230,7 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
             initiallyExpanded: false,
             tilePadding: const EdgeInsets.symmetric(horizontal: 12),
             childrenPadding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
-            leading: running && _busy && _active != null
+            leading: running && _busy && !_offline && _active != null
                 ? AgentActivityIcon(
                     agentId: _active!.agent,
                     icon: _active!.icon,
@@ -4246,7 +4276,7 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
                         : const Icon(Icons.stop, size: 20),
-                    onPressed: _stopping ? null : _cancel,
+                    onPressed: _stopping || _offline ? null : _cancel,
                   )
                 : (planInfo != null && _client != null)
                 ? Row(
@@ -5088,7 +5118,7 @@ class _AgentScreenState extends ConsumerState<AgentScreen>
     }
     return IconButton.filled(
       tooltip: _stopping ? 'Stopping…' : 'Stop',
-      onPressed: _stopping ? null : _cancel,
+      onPressed: _stopping || _offline ? null : _cancel,
       icon: _stopping
           ? const SizedBox.square(
               dimension: 18,

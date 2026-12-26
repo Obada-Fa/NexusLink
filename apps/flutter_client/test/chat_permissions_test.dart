@@ -102,6 +102,29 @@ class PermissionsRepository extends ChatRepository {
   };
 }
 
+class _Link extends Notifier<RpcStatus> {
+  @override
+  RpcStatus build() => RpcStatus.connected;
+  void set(RpcStatus value) => state = value;
+}
+
+final _linkProvider = NotifierProvider<_Link, RpcStatus>(_Link.new);
+
+/// The same chat with a turn running on the PC.
+class WorkingRepository extends PermissionsRepository {
+  WorkingRepository(super.pc);
+  @override
+  Map<String, dynamic> get summary => {
+    ...super.summary,
+    'execution': 'working',
+    'live': {
+      'state': 'working',
+      'step': 'Thinking',
+      'turnStartedAt': DateTime.now().millisecondsSinceEpoch,
+    },
+  };
+}
+
 Future<void> openChat(
   WidgetTester tester,
   PermissionsHost pc, {
@@ -286,6 +309,43 @@ void main() {
       expect(pc.changes.single, {'agentSessionId': 'task-1', 'mode': 'ask'});
       await openMenu(tester);
       expect(find.text('Ask for approval'), findsOneWidget);
+      await teardown(tester);
+    },
+  );
+
+  testWidgets(
+    'a PC chat stops its live timer and Working… when the link drops',
+    (tester) async {
+      final pc = PermissionsHost()..agent = 'opencode';
+      final repo = WorkingRepository(pc);
+      final container = ProviderContainer(
+        overrides: [
+          activeClientProvider.overrideWithValue(pc),
+          connectionStatusProvider.overrideWith(
+            (ref) => ref.watch(_linkProvider),
+          ),
+          chatRepositoryProvider.overrideWithValue(repo),
+          chatCacheProvider.overrideWithValue(repo.cache),
+        ],
+      );
+      addTearDown(container.dispose);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            home: AgentScreen(libraryChat: ChatSummary(repo.summary)),
+          ),
+        ),
+      );
+      await settle(tester);
+      expect(find.text('Working…'), findsOneWidget);
+      expect(find.byType(ChatLiveHeader), findsOneWidget);
+
+      container.read(_linkProvider.notifier).set(RpcStatus.disconnected);
+      await settle(tester);
+      expect(find.text('Working…'), findsNothing);
+      expect(find.byType(ChatLiveHeader), findsNothing);
+      expect(find.byKey(const ValueKey('chat-lost-touch')), findsOneWidget);
       await teardown(tester);
     },
   );

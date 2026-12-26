@@ -8,6 +8,7 @@ import 'package:nexuslink/src/rpc/rpc_client.dart';
 import 'package:nexuslink/src/screens/agent_screen.dart';
 import 'package:nexuslink/src/state/agent_history.dart';
 import 'package:nexuslink/src/state/connection.dart';
+import 'package:nexuslink/src/widgets/agent_activity_icon.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// A PC with one chat whose busy flag and history the test sets, to check
@@ -124,7 +125,9 @@ Future<ProviderContainer> pumpChat(
     ProviderScope(
       overrides: [
         activeClientProvider.overrideWithValue(pc),
-        connectionStatusProvider.overrideWith((ref) => ref.watch(_linkProvider)),
+        connectionStatusProvider.overrideWith(
+          (ref) => ref.watch(_linkProvider),
+        ),
       ],
       child: MaterialApp(
         home: AgentScreen(initialTaskId: open ? 'task-1' : null),
@@ -189,7 +192,8 @@ void main() {
               'seq': 2,
               'ts': 2,
               'kind': 'error',
-              'text': 'Antigravity ended unexpectedly: it exited without a reply.',
+              'text':
+                  'Antigravity ended unexpectedly: it exited without a reply.',
             },
           ];
         await tester.tap(find.text('Fix login'));
@@ -221,6 +225,43 @@ void main() {
       expect(find.text('Working…'), findsNothing);
       await teardown(tester);
     });
+
+    testWidgets(
+      'a lost connection never keeps Working… on: the chat says it lost touch, '
+      'then shows the real end after reconnecting',
+      (tester) async {
+        final pc = RunningHost()
+          ..busy = true
+          ..taskState = 'running';
+        final c = await pumpChat(tester, pc);
+        expect(find.text('Working…'), findsWidgets);
+
+        // The phone drops off the network; the turn ends without it.
+        c.read(_linkProvider.notifier).set(RpcStatus.disconnected);
+        await settle(tester);
+        expect(find.text('Working…'), findsNothing);
+        expect(find.byKey(const ValueKey('chat-lost-touch')), findsOneWidget);
+        expect(
+          tester
+              .widgetList<AgentActivityIcon>(find.byType(AgentActivityIcon))
+              .where((icon) => icon.active),
+          isEmpty,
+        );
+        // Each retry passes through "connecting": still not live.
+        c.read(_linkProvider.notifier).set(RpcStatus.connecting);
+        await settle(tester);
+        expect(find.text('Working…'), findsNothing);
+
+        pc
+          ..busy = false
+          ..taskState = 'idle';
+        c.read(_linkProvider.notifier).set(RpcStatus.connected);
+        await settle(tester);
+        expect(find.text('Working…'), findsNothing);
+        expect(find.byKey(const ValueKey('chat-lost-touch')), findsNothing);
+        await teardown(tester);
+      },
+    );
 
     testWidgets(
       'a reconnect after missed updates shows the true state both ways, '
